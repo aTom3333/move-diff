@@ -1,0 +1,7 @@
+[package]
+name = "move-diff"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+imara-diff = "0.2"
