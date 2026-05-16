@@ -18,11 +18,48 @@ The algorithmic inspirations are:
 - =git diff --color-moved= for structural move detection,
 - =git blame -CCC= for similarity-based pairing of modified-but-related lines.
 
+* Design intent
+
+The tool exists to serve /code review/.  Its job is to direct a human
+reviewer's attention to code that has actually changed.  Content that is
+byte-for-byte identical between old and new -- regardless of where it sits
+in the file -- does not need to be reviewed and is therefore intentionally
+not flagged.
+
+This principle has a direct algorithmic consequence: a move detected by
+the algorithm is always a /relocation that the underlying line diff
+considered to be a deletion + addition/.  Relocations that the line diff
+classified as "kept" (because the content is part of the longest common
+subsequence) are *not* re-classified as moves.  Two concrete consequences:
+
+- *Swap of two blocks.* When two blocks exchange positions, the line diff
+  picks one of them (typically the longer) as the LCS anchor and reports
+  the other as deleted-then-added.  Move detection then surfaces the
+  /shorter/ block as a move; the longer block is treated as unchanged and
+  is not reported.  The reviewer's eye is correctly drawn to the single
+  block that needs verification, not to a redundant duplicate report of
+  the anchor.  Tests that expect both halves of a swap to appear in the
+  output are incorrect.
+
+- *Single relocation with no counter-move.* When a block is relocated and
+  no other block fills its old slot in a way that competes for the LCS,
+  the relocated block /itself/ is the LCS and is reported as unchanged.
+  Surrounding additions and deletions are reported normally.
+
+The future modified-move pass (level 2, similarity-based) will surface a
+distinct, complementary case: a block that moved /and/ was edited.  There
+the reviewer must verify both "did it move?" and "what changed inside?",
+and the relocation /does/ deserve to be flagged.  Pure relocations of
+byte-identical content remain intentionally invisible.
+
 * Scope
 
 ** In scope
 - Two-input diff: =old: &str=, =new: &str=.
 - Detection of /unmodified/ moved blocks (MVP, currently implemented).
+  "Unmodified" refers to the /content/ of the moved block being identical
+  between old and new (modulo whitespace normalisation), not to the
+  relocation status of arbitrary identical content -- see [[* Design intent]].
 - Detection of /modified/ moved blocks: contiguous regions that moved
   /and/ were edited in transit, paired up by a similarity score.
 - A three-level diff hierarchy (see [[* Diff levels]]):
@@ -208,6 +245,12 @@ Run a conventional line-level diff (Histogram, via =imara-diff=) on the
 /raw/ lines of =old= and =new=.  This phase identifies which lines are
 unchanged, which are candidates for deletion, and which are candidates for
 addition.  No move logic yet.
+
+The classification produced by this phase directly bounds what move
+detection can find.  A block that the line diff considers /kept/ -- because
+its content is part of the longest common subsequence, even if its position
+changed -- is not a move candidate.  This is intentional; see
+[[* Design intent]].
 
 *** Phase B: normalisation
 Build flat vectors of /deleted/ and /added/ lines, each tagged with their
