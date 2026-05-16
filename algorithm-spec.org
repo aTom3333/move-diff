@@ -1,0 +1,473 @@
+#+TITLE: move-diff Algorithm Specification
+#+DATE: 2026
+
+This document is the reference specification for the diff algorithm implemented
+in this crate.  It describes /what/ the library computes, /what data it returns/,
+and /which design constraints/ shape the public API.  It is the source of truth
+for what "done" means; companion notes (=rendering-notes.org=) cover the
+consumer-side rendering concerns that influence some of the choices below.
+
+* Goal
+
+Produce a structured diff between two text inputs that recognises /moved blocks
+of lines/, including blocks that have been modified during the move.  The output
+must be rich enough to drive a side-by-side viewer that shows moved code at
+both its old and new location with inner-diff highlighting.
+
+The algorithmic inspirations are:
+- =git diff --color-moved= for structural move detection,
+- =git blame -CCC= for similarity-based pairing of modified-but-related lines.
+
+* Scope
+
+** In scope
+- Two-input diff: =old: &str=, =new: &str=.
+- Detection of /unmodified/ moved blocks (MVP, currently implemented).
+- Detection of /modified/ moved blocks: contiguous regions that moved
+  /and/ were edited in transit, paired up by a similarity score.
+- A three-level diff hierarchy (see [[* Diff levels]]):
+  1. line-wise + move detection,
+  2. line-wise inside a moved block,
+  3. word-wise inside any matched-but-changed line pair.
+
+** Out of scope (for now)
+- Cross-file move detection across the files of a git commit.  Will be
+  added later; the data model should be forward-compatible.
+- /Copy detection/ -- when a block is duplicated to a new location while the
+  original remains in place (git =-C/-CC/-CCC=).
+- /Inverse copy/ -- detecting that duplicated code has been factored into a
+  shared function.  Interesting future direction, not part of this spec.
+- File renames.  Out of scope until cross-file moves land.
+
+* Diff levels
+
+A complete diff is structured in three nested levels.  Each level reuses the
+machinery of the level below.
+
+** Level 1 -- line-wise diff with move detection
+The top level.  Compares old and new line-by-line and classifies each region as
+either an addition, a deletion, or a move (possibly modified).  Move detection
+is the distinguishing feature of this crate; everything below the top level is
+a conventional sub-problem.
+
+Output: =Vec<Change>= (see [[* Output data model]]).
+
+** Level 2 -- line-wise diff inside a moved block
+A moved block whose old and new content differ (a /modified move/) carries an
+inner line-level diff that describes which lines /within/ the block were
+modified, added, or removed in transit.  This is a plain line-level diff
+restricted to the block content; it does not recurse into further move
+detection.
+
+Output: =Vec<LineHunk>= attached to the =MoveHunk=.  Empty for unmodified
+moves.
+
+** Level 3 -- word-wise diff inside a line-level hunk
+Wherever a level-1 or level-2 hunk has both old and new content (i.e. it is a
+modification, not a pure addition or deletion), a word-level diff highlights
+what changed within the hunk.  The word diff is computed over the /entire
+hunk content/ -- i.e. the concatenation of =old_content= and the concatenation
+of =new_content= -- not per-line.  A single word-level operation may therefore
+span a line boundary.
+
+Output: =Vec<WordHunk>= attached to the =LineHunk=.
+
+* Output data model
+
+The shape below describes the /conceptual/ data model.  Concrete Rust names may
+evolve; what matters is the information available to consumers.
+
+The model is built on a /hunk/ rather than a per-kind-variant abstraction.
+The model is uniform within each level but uses two distinct types --
+=LineHunk= and =WordHunk= -- because they live in different conceptual
+worlds (line ranges vs. byte ranges, presence vs. absence of further nesting).
+
+** Top level: DiffEntry
+
+#+BEGIN_SRC rust
+enum DiffEntry {
+    Hunk(LineHunk),   // regular: addition, deletion, or in-place modification
+    Move(MoveHunk),   // a moved block, possibly with modifications inside
+}
+#+END_SRC
+
+Empty =old_range= ⇒ addition; empty =new_range= ⇒ deletion; both non-empty
+⇒ modification.  The structural distinction between a non-move hunk and a
+move is encoded in the enum, not in a flag: a move carries strictly more data
+(an inner line diff over the whole block content) and therefore deserves a
+distinct type.
+
+** LineHunk (level 1 regular, and level 2 inside a move)
+
+#+BEGIN_SRC rust
+struct LineHunk {
+    old_range: LineRange,           // 1-indexed, half-open, as today
+    new_range: LineRange,
+    old_content: Vec<String>,       // the CHANGED lines on the old side only
+    new_content: Vec<String>,       // the CHANGED lines on the new side only
+    inner_word_diff: Vec<WordHunk>, // L3; empty if either side is empty,
+                                    // or if both sides are byte-identical
+}
+#+END_SRC
+
+Semantic notes:
+- =old_content= / =new_content= contain /only/ the changed lines.  Unchanged
+  surrounding lines are implicit (they sit between hunks).  This matches the
+  classic diff convention.
+- A pure addition has =old_range.is_empty()= and =old_content.is_empty()=.
+  Mirror for deletion.
+- =inner_word_diff= operates over the concatenation of =old_content= (joined
+  with =\n=) and =new_content= (joined with =\n=).  =WordHunk= ranges are
+  /byte offsets/ into these joined strings.  See [[* Per-line highlights]] below
+  for converting that into per-line render information.
+
+** MoveHunk (level 1, moved block)
+
+#+BEGIN_SRC rust
+struct MoveHunk {
+    old_range: LineRange,
+    new_range: LineRange,
+    old_lines: Vec<String>,          // ALL lines of the block on the old side
+    new_lines: Vec<String>,          // ALL lines of the block on the new side
+    inner_line_diff: Vec<LineHunk>,  // L2; empty for unmodified moves
+}
+#+END_SRC
+
+Critical semantic difference from =LineHunk=:
+- =MoveHunk.old_lines= / =new_lines= contain /every/ line of the block,
+  including lines that are unchanged within the move.  This is /not/
+  symmetric with =LineHunk.old_content= / =new_content=.
+- The difference is justified by use case: a renderer of a moved block must
+  display the entire block at both its old and new positions, including the
+  unchanged lines inside it.  A renderer of a regular hunk only displays the
+  changed region, with surrounding unchanged context coming from the source
+  files directly.
+- =inner_line_diff= describes the level-2 changes /within/ the block.  Each
+  inner =LineHunk= refers to a sub-range of the block; ranges in those inner
+  hunks are expressed as offsets into the move (1-indexed, relative to the
+  block, or absolute file lines -- to be decided at implementation; the spec
+  recommends absolute file lines for consistency).
+- For an unmodified move, =inner_line_diff= is empty and =old_lines= equals
+  =new_lines= modulo whitespace normalisation.
+
+** WordHunk (level 3, leaf)
+
+#+BEGIN_SRC rust
+struct WordHunk {
+    old_range: Range<usize>,   // byte offsets into the joined old_content
+    new_range: Range<usize>,   // byte offsets into the joined new_content
+}
+#+END_SRC
+
+No further nesting; word level is the bottom of the hierarchy.
+
+The text content of the change is /not/ stored on =WordHunk=.  Callers
+recover it by slicing the joined =old_content= / =new_content= of the
+enclosing =LineHunk=.  Rationale: word ranges are small and cheap to keep,
+text would duplicate data already on the parent hunk, and callers needing
+the raw bytes usually need them in context anyway.
+
+Tokenisation policy (i.e. what constitutes a "word") is implementation-
+defined; common practice is to alternate runs of word characters,
+whitespace, and punctuation.  The spec only requires:
+- =old_range= and =new_range= refer to valid UTF-8 character boundaries in
+  their respective joined strings,
+- concatenating the slices of =old_content= covered by =WordHunk.old_range=
+  with the unchanged surrounding text reproduces the original joined
+  =old_content=, and the same for =new=.
+
+** Per-line highlights
+
+To turn a =LineHunk='s =inner_word_diff= into per-visible-line highlight
+ranges for rendering, the library exposes:
+
+#+BEGIN_SRC rust
+impl LineHunk {
+    /// Returns the byte ranges within line `i` of `old_content` that are
+    /// covered by an `inner_word_diff` entry.  Ranges are relative to the
+    /// start of that line.  Word hunks that span a line boundary contribute
+    /// a clipped range to each crossed line.
+    pub fn old_highlights_for_line(&self, i: usize) -> Vec<Range<usize>>;
+
+    /// Mirror for the new side.
+    pub fn new_highlights_for_line(&self, i: usize) -> Vec<Range<usize>>;
+}
+#+END_SRC
+
+These are computed on demand; the data model itself remains compact.  This
+also means consumers that never need per-line highlights pay nothing.
+
+* Algorithm
+
+** Level 1: line-wise diff with move detection
+
+The algorithm proceeds in five phases.
+
+*** Phase A: raw line diff
+Run a conventional line-level diff (Histogram, via =imara-diff=) on the
+/raw/ lines of =old= and =new=.  This phase identifies which lines are
+unchanged, which are candidates for deletion, and which are candidates for
+addition.  No move logic yet.
+
+*** Phase B: normalisation
+Build flat vectors of /deleted/ and /added/ lines, each tagged with their
+original file line number.  Each line is normalised before being compared:
+- trim leading and trailing whitespace (including =\r=);
+- the normalised form is used only for matching; the raw line is preserved
+  for the final output.
+
+This normalisation makes CRLF/LF differences and indentation changes
+transparent to move detection.
+
+*** Phase C: candidate block enumeration
+For every position in the deleted list whose normalised content also appears
+in the added list, generate a candidate move block by extending forward as
+long as:
+- normalised lines continue to match,
+- file line numbers remain consecutive on both sides (a moved block must be
+  contiguous in /both/ source and destination).
+
+To avoid enumerating O(N²) sub-blocks of any larger match, candidates are
+generated only at /genuine block starts/ (positions that are not interior to
+a larger match).
+
+Open implementation note: the current enumeration is worst-case O(N²) when
+all changed lines collide on the same content.  A suffix-array-based
+enumerator over integer-encoded lines (with hunk-boundary sentinels) reaches
+O(N log N).  Not required for the MVP.
+
+*** Phase D: pairing
+This is where the modified-move milestone diverges from the MVP.
+
+**** MVP (currently implemented): exact matching
+Phase C already produced only candidates with identical normalised content,
+so pairing is implicit.
+
+**** Future: similarity-based pairing
+For modified moves, the pairing problem is:
+- Some deleted lines do not have an /exact/ match in the added list but have
+  one or more /similar/ ones.
+- Group consecutive (line-i, line-j) similar pairs that are file-consecutive
+  on both sides into candidate blocks of modified moves.
+
+The similarity function is abstracted behind a trait so multiple
+implementations can be tried and compared empirically (quality vs. cost):
+
+#+BEGIN_SRC rust
+trait LineSimilarity {
+    /// Returns a similarity in [0.0, 1.0].  1.0 = identical, 0.0 = unrelated.
+    fn similarity(&self, a: &str, b: &str) -> f32;
+}
+#+END_SRC
+
+Candidate implementations:
+- Normalised Levenshtein or LCS ratio over characters (most accurate, costly).
+- Token Jaccard / token-set overlap (cheap, robust for code).
+- Trigram cosine similarity.
+
+The similarity threshold is configurable (default TBD; git uses 50% for
+=-C=).  Pairs below threshold are not eligible.
+
+The exact grouping algorithm is left for the implementation phase; it must
+respect the same "contiguity on both sides" invariant as the MVP and produce
+maximal blocks.
+
+*** Phase E: selection
+Sort candidate blocks by length (longest first).  Walk the list and accept
+each block whose lines have not already been claimed by a previously-accepted
+block; mark its lines as used.  Greedy by size is a deliberate choice: it
+matches =git diff --color-moved= behaviour and keeps the algorithm fast.
+
+*** Phase F: representative-line filter
+Discard candidate blocks that contain /no representative line/.  A line is
+representative if its normalised form has at least =min_alphanumeric=
+alphanumeric characters (default: 3).  This prevents lone =}=, blank lines,
+or separator comments from forming a move on their own; they may still be
+part of a larger block.
+
+*** Output assembly
+Lines still unclaimed after selection are emitted as =LineHunk= entries:
+- pure additions: =old_range.is_empty()=, =new_content= populated;
+- pure deletions: =new_range.is_empty()=, =old_content= populated;
+- in-place modifications: both ranges non-empty (adjacent additions and
+  deletions in the same locus collapse into a single =LineHunk= with both
+  sides populated).
+
+A =LineHunk= with both sides populated also has its level-3 =inner_word_diff=
+filled in.  Moved blocks become =MoveHunk= entries with their
+=inner_line_diff= populated when modified.
+
+** Level 2: inner line diff inside a moved block
+A conventional line-level diff over =old_lines= and =new_lines= of a modified
+move, emitted as =Vec<LineHunk>=.  Whitespace normalisation is /not/ applied
+at this level; consumers want to see what actually changed, including
+formatting.  Each emitted =LineHunk= has its own =inner_word_diff= populated.
+
+Implementation candidate: reuse =imara-diff= over the block's two slices.
+
+** Level 3: word-wise diff
+A token-level diff (e.g. Myers or Histogram, applied to the token sequence of
+the joined =old_content= and joined =new_content=) producing
+=Vec<WordHunk>=.  Tokenisation is implementation-defined; common practice is
+to alternate runs of word characters, whitespace, and punctuation.
+
+* Configuration
+
+A single configuration struct gathers tunables, passed by reference to the top
+entry points.  The MVP shape is:
+
+#+BEGIN_SRC rust
+struct MoveConfig {
+    /// Minimum alphanumeric character count for a "representative" line.
+    /// Default: 3.
+    min_alphanumeric: usize,
+
+    /// Similarity threshold for modified-move pairing, in [0.0, 1.0].
+    /// Pairs below this are not eligible.  Default: TBD (likely 0.5).
+    /// Unused until similarity-based pairing lands.
+    similarity_threshold: f32,
+
+    /// Pluggable similarity function.  Unused until similarity-based
+    /// pairing lands; default is a cheap token-overlap implementation.
+    similarity: Box<dyn LineSimilarity>,
+}
+#+END_SRC
+
+* Public API
+
+The library is split into independent layers; each entry point does one thing.
+This keeps third-party consumers from paying for work they do not need and
+makes each layer independently testable.
+
+** Layer 1: line diff with move detection
+#+BEGIN_SRC rust
+pub fn diff_with_moves(
+    old: &str,
+    new: &str,
+    config: &MoveConfig,
+) -> Vec<DiffEntry>;
+#+END_SRC
+Returns the level-1 diff.  Inner diffs on =LineHunk= (level 3) and
+=MoveHunk= (level 2, and level 3 recursively) are populated.  Whether
+=diff_with_moves= runs the lower levels itself or composes them internally
+is an implementation choice; the contract is "everything that the variant
+can carry is present."
+
+** Layer 2: line diff (no move detection)
+#+BEGIN_SRC rust
+pub fn line_diff(old: &[&str], new: &[&str]) -> Vec<LineHunk>;
+#+END_SRC
+A standalone line-level differ.  Each emitted =LineHunk= has its
+=inner_word_diff= populated.  Used internally for the inner diff of a
+=MoveHunk= and for the in-place modifications at level 1; also usable as
+a library function by callers who do not need move detection.
+
+** Layer 3: word diff
+#+BEGIN_SRC rust
+pub fn word_diff(old: &str, new: &str) -> Vec<WordHunk>;
+#+END_SRC
+A standalone token-level differ over two strings (the joined hunk content
+on each side).  Reused everywhere a =LineHunk='s =inner_word_diff= needs
+to be filled.
+
+** Composition
+A consumer that wants the full three-level diff calls only
+=diff_with_moves= and reads the nested fields off the returned values.
+A consumer that only wants move detection without inner content is not
+first-class today; if the use case appears, an additional entry point or
+a config flag can be added.
+
+* Ordering of the output
+
+The output of =diff_with_moves= is a flat =Vec<Change>=.  For a conventional
+line diff a natural ordering exists ("hunks appear in file order"), because
+both files agree.  In this library /that natural order does not exist/: a move
+appears at one position in the old file and a different position in the new
+file, so "in file order" depends on which file you look at.
+
+The spec does not currently lock down an order.  Recorded options for later
+decision:
+- =new_range.start= ascending -- matches the order in which a reader of the
+  new file encounters the changes; convenient for IDE-style overlays.
+- =old_range.start= ascending -- matches the order in which a reader of the
+  old file encounters the changes.
+- Both, exposed as separate iterator methods.
+- Unspecified, leaving sort responsibility to the consumer.
+
+Implementations must, however, be /deterministic/: the same inputs must always
+produce the same output sequence.
+
+* Constraints from the Emacs rendering side
+
+These constraints influence the API but are not algorithmic per se.  See
+=rendering-notes.org= for the full story.
+
+** Eager inner diffs
+The Emacs phantom-string renderer must construct the entire decorated string
+before attaching it as a =before-string= overlay; it cannot lazily compute
+inner-diff data after the fact.  Therefore: every =LineHunk= with both
+sides populated must already carry its =inner_word_diff=, and every
+=MoveHunk= must already carry its =inner_line_diff= (whose inner =LineHunk=
+entries are themselves fully populated).
+
+** Visual line count matching
+Phantom rendering and real-side rendering must produce the /same visual line
+count/ for the same block, or scroll synchronisation breaks.  Unlike the
+row-aligned representation discussed in earlier drafts, the hunk-based
+=inner_line_diff= does /not/ structurally encode this invariant: the
+renderer is responsible for padding each side so that totals match,
+typically by emitting =max(hunk.old_content.len(), hunk.new_content.len())=
+visual rows per inner hunk.
+
+This is a deliberate trade-off: the data model stays compact (unchanged
+lines inside a move are represented once, in =MoveHunk.old_lines= /
+=new_lines=, not duplicated per row), at the cost of one well-defined
+rendering pass.  A renderer-side helper or a test asserting that both
+sides produce equal row counts is recommended early.
+
+** Both sides present
+The phantom renderer at the /old/ position needs the new-side content of
+the move (and vice versa); =MoveHunk= therefore carries both =old_lines=
+and =new_lines= even for unmodified moves.  Similarly, =LineHunk= carries
+both =old_content= and =new_content= for modifications.
+
+** Per-line word-highlight helper
+Rendering each line of a hunk requires knowing which intra-line byte ranges
+are highlighted.  This is provided by =LineHunk::old_highlights_for_line=
+and =new_highlights_for_line=; see [[* Per-line highlights]].
+
+** Line-number availability
+The renderer must know each block's old and new line numbers at the moment
+it builds the phantom string.  These are available via =old_range= /
+=new_range= on both =LineHunk= and =MoveHunk=.
+
+* Forward compatibility checklist
+
+Items that are out of scope today but should not be made impossible by the
+current API shape:
+
+- Cross-file moves: the public entry point currently takes two =&str=.  The
+  cross-file variant will likely take an iterator of =(path, old, new)=
+  tuples and return =Vec<FileDiff>= (or similar).  =MoveHunk= would gain
+  =old_file= / =new_file= fields; existing fields stay.  No conflict with
+  the current API.
+- Pluggable similarity: trait-based from the start; new implementations can
+  be added without touching callers.
+- Word-diff tokenisation policy: the =WordHunk= type does not encode the
+  tokenisation choice, leaving room to experiment.
+- Optional move-only mode (no inner diffs): can be added later via a config
+  flag or a separate entry point without changing the data model.
+
+* Summary checklist for algorithm work
+
+- [X] Level 1, MVP: exact unmodified moves (current code).
+- [ ] Migrate current output type to =DiffEntry= / =LineHunk= / =MoveHunk=.
+- [ ] Level 1 polish: fix CRLF-vs-LF tokenisation in the raw diff pass.
+- [ ] Wire the CLI binary to =diff_with_moves=.
+- [ ] Layer 2: =line_diff= emitting =Vec<LineHunk>=.
+- [ ] Layer 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.
+- [ ] =LineHunk::old_highlights_for_line= / =new_highlights_for_line= helpers.
+- [ ] Similarity trait + at least one implementation.
+- [ ] Phase D similarity-based pairing for modified moves.
+- [ ] Lock down output ordering.
+- [ ] Forward-compatible entry point for cross-file diffs.
