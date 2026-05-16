@@ -254,13 +254,17 @@ changed -- is not a move candidate.  This is intentional; see
 
 *** Phase B: normalisation
 Build flat vectors of /deleted/ and /added/ lines, each tagged with their
-original file line number.  Each line is normalised before being compared:
-- trim leading and trailing whitespace (including =\r=);
-- the normalised form is used only for matching; the raw line is preserved
-  for the final output.
+original file line number. Each line is normalised before being compared
+using the configured /move-detection/ [[* Whitespace handling][whitespace mode]] (see Configuration). The
+normalised form is used only for matching; the raw line is preserved for
+the final output.
 
-This normalisation makes CRLF/LF differences and indentation changes
-transparent to move detection.
+Move detection's whitespace mode is always at least as lenient as the
+base diff's: a line that the base diff considers different may be paired
+as a move, but the converse is impossible (imara-diff has already declared
+lines that survive Phase A's stricter-or-equal comparison as equal, and
+they are therefore not in the delete/add pool that move detection works
+over).
 
 *** Phase C: candidate block enumeration
 For every position in the deleted list whose normalised content also appears
@@ -379,8 +383,16 @@ struct MoveConfig {
 
     /// Minimum number of lines for a move block to be reported.  Smaller
     /// candidates are discarded by Phase G (their lines are marked used
-    /// and do not fall through to additions/deletions).  Default: 3.
+    /// and do not fall through to additions/deletions).  Default: 2.
     min_move_lines: usize,
+
+    /// Whitespace lenience used by Phase A. See [[* Whitespace handling]].
+    base_whitespace: WhitespaceMode,
+
+    /// Whitespace lenience used by Phase B and later. Must be at least
+    /// as lenient as `base_whitespace`; if set stricter, it is silently
+    /// coerced back up.
+    move_whitespace: WhitespaceMode,
 
     /// Similarity threshold for modified-move pairing, in [0.0, 1.0].
     /// Pairs below this are not eligible.  Default: TBD (likely 0.5).
@@ -392,6 +404,30 @@ struct MoveConfig {
     similarity: Box<dyn LineSimilarity>,
 }
 #+END_SRC
+
+** Whitespace handling
+
+Whitespace handling is configurable at two points -- the base line diff
+(Phase A) and move detection (Phase B and later) -- on a three-level
+strictness scale, ordered by lenience:
+
+| Mode                          | What it ignores                              |
+|-------------------------------+----------------------------------------------|
+| =Exact=                       | nothing -- byte-for-byte comparison          |
+| =IgnoreLineEndings=           | trailing =\r= / =\n= (CRLF and LF agree)     |
+| =IgnoreSurrounding=           | all leading and trailing whitespace per line |
+
+Defaults: =base_whitespace = IgnoreLineEndings= (CRLF/LF transparent),
+=move_whitespace = IgnoreSurrounding= (a re-indentation does not break
+move detection).
+
+*** Constraint: move >= base
+=move_whitespace= must be at least as lenient as =base_whitespace=.
+Going stricter would be useless: imara-diff has already declared the
+stricter-equal lines to be the same and they are not in the delete/add
+pool that move detection scans. If the user configures a stricter
+=move_whitespace=, the implementation silently coerces it up to
+=base_whitespace= (see =MoveConfig::effective_move_whitespace=).
 
 * Public API
 
@@ -520,13 +556,22 @@ current API shape:
 
 * Summary checklist for algorithm work
 
-- [X] Level 1, MVP: exact unmodified moves (current code).
-- [ ] Migrate current output type to =DiffEntry= / =LineHunk= / =MoveHunk=.
-- [ ] Level 1 polish: fix CRLF-vs-LF tokenisation in the raw diff pass.
-- [ ] Wire the CLI binary to =diff_with_moves=.
-- [ ] Layer 2: =line_diff= emitting =Vec<LineHunk>=.
-- [ ] Layer 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.
-- [ ] =LineHunk::old_highlights_for_line= / =new_highlights_for_line= helpers.
+- [X] Level 1, MVP: exact unmodified moves.
+- [X] Migrate output type to =DiffEntry= / =LineHunk= / =MoveHunk= / =WordHunk=.
+- [X] Wire the CLI binary to =diff_with_moves= (terminal side-by-side renderer).
+- [X] =LineHunk::old_highlights_for_line= / =new_highlights_for_line= helpers
+      (implemented; unused until level-3 word-diff lands).
+- [X] Fix fall-through grouping bug (chunk_by collapsed non-adjacent lines).
+- [X] Phase A / B: configurable whitespace lenience (=WhitespaceMode= with
+      Exact / IgnoreLineEndings / IgnoreSurrounding, two-stage with coercion).
+- [ ] Phase E: boundary extension of accepted move blocks (absorb adjacent
+      matching lines so trailing =}= and blanks travel with the move).
+- [ ] Output assembly: group adjacent leftover deletion+addition runs into
+      a single =LineHunk= with both sides populated (modification grouping).
+- [ ] Phase G: minimum-move-size filter (=min_move_lines=, default 2).
+- [ ] Level 2: =line_diff= emitting =Vec<LineHunk>= for the inside of a
+      modified move.
+- [ ] Level 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.
 - [ ] Similarity trait + at least one implementation.
 - [ ] Phase D similarity-based pairing for modified moves.
 - [ ] Lock down output ordering.

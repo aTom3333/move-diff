@@ -122,6 +122,21 @@ pub enum DiffEntry {
     Move(MoveHunk),
 }
 
+/// How leniently lines should be compared. Three points on a strictness
+/// scale, ordered by lenience: `Exact < IgnoreLineEndings < IgnoreSurrounding`.
+///
+/// `Exact` is byte-for-byte (CRLF differs from LF, spaces differ from tabs).
+/// `IgnoreLineEndings` strips trailing `\r` and `\n` so CRLF/LF are
+/// transparent. `IgnoreSurrounding` also trims leading and trailing
+/// whitespace from each line, so an indentation change (or a formatter
+/// switching spaces and tabs) does not register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WhitespaceMode {
+    Exact,
+    IgnoreLineEndings,
+    IgnoreSurrounding,
+}
+
 /// Configuration for the move-detection algorithm.
 #[derive(Debug, Clone)]
 pub struct MoveConfig {
@@ -129,12 +144,109 @@ pub struct MoveConfig {
     /// contain to count as "representative".  Blocks with no representative
     /// line are not eligible to form a move on their own.
     pub min_alphanumeric: usize,
+
+    /// Whitespace lenience used by the base line diff (Phase A).
+    pub base_whitespace: WhitespaceMode,
+
+    /// Whitespace lenience used by move detection (Phase B and later).
+    /// Must be at least as lenient as `base_whitespace`; if it is set
+    /// stricter, [`Self::effective_move_whitespace`] silently coerces it
+    /// back up to `base_whitespace`. Going stricter than the base diff
+    /// would be useless: imara-diff has already declared those lines
+    /// equal (so they are not in the delete/add pool to begin with).
+    pub move_whitespace: WhitespaceMode,
 }
 
 impl Default for MoveConfig {
     fn default() -> Self {
         Self {
             min_alphanumeric: 3,
+            // CRLF/LF transparent at the base level -- almost always what a
+            // reviewer wants.
+            base_whitespace: WhitespaceMode::IgnoreLineEndings,
+            // Move detection tolerates indentation changes by default
+            // (refactor that re-nests code is the canonical example).
+            move_whitespace: WhitespaceMode::IgnoreSurrounding,
+        }
+    }
+}
+
+impl MoveConfig {
+    /// The whitespace mode actually applied during move detection. Always
+    /// `>= base_whitespace`.
+    pub fn effective_move_whitespace(&self) -> WhitespaceMode {
+        self.move_whitespace.max(self.base_whitespace)
+    }
+}
+
+/// Apply a [`WhitespaceMode`] to a line yielded by `str::lines`. The
+/// returned slice borrows from `line`; nothing is copied.
+fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
+    match mode {
+        WhitespaceMode::Exact => line,
+        // `str::lines` already strips `\n` and `\r\n` cleanly; this defends
+        // against a lone trailing `\r` (or other oddball line ending).
+        WhitespaceMode::IgnoreLineEndings => line.trim_end_matches('\r'),
+        WhitespaceMode::IgnoreSurrounding => line.trim(),
+    }
+}
+
+/// [`imara_diff::TokenSource`] that emits lines with a chosen
+/// [`WhitespaceMode`] applied. Tokens are `&str` slices of the original
+/// input (no copying).
+#[derive(Clone, Copy)]
+struct NormalisedLines<'a> {
+    rest: &'a str,
+    mode: WhitespaceMode,
+}
+
+impl<'a> NormalisedLines<'a> {
+    fn new(text: &'a str, mode: WhitespaceMode) -> Self {
+        Self { rest: text, mode }
+    }
+}
+
+impl<'a> Iterator for NormalisedLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let end = self
+            .rest
+            .find('\n')
+            .map(|i| i + 1)
+            .unwrap_or(self.rest.len());
+        let (raw, rem) = self.rest.split_at(end);
+        self.rest = rem;
+        Some(match self.mode {
+            // Same as `imara_diff::sources::lines`: token includes the
+            // trailing newline so CRLF and LF differ.
+            WhitespaceMode::Exact => raw,
+            WhitespaceMode::IgnoreLineEndings => raw
+                .strip_suffix('\n')
+                .unwrap_or(raw)
+                .trim_end_matches('\r'),
+            WhitespaceMode::IgnoreSurrounding => raw.trim(),
+        })
+    }
+}
+
+impl<'a> imara_diff::TokenSource for NormalisedLines<'a> {
+    type Token = &'a str;
+    type Tokenizer = Self;
+    fn tokenize(&self) -> Self::Tokenizer {
+        *self
+    }
+    fn estimate_tokens(&self) -> u32 {
+        // Match what `imara_diff::sources::ByteLines::estimate_tokens`
+        // does: take a small sample and extrapolate.
+        let sample: usize = self.take(20).map(|line| line.len()).sum();
+        if sample == 0 {
+            100
+        } else {
+            (self.rest.len() * 20 / sample.max(1)) as u32
         }
     }
 }
@@ -144,9 +256,9 @@ impl Default for MoveConfig {
 // ---------------------------------------------------------------------------
 
 /// Compute a diff between `old` and `new`, detecting moved line blocks.
-///
-/// Lines are compared after trimming leading/trailing whitespace (including
-/// `\r`).
+/// Uses [`MoveConfig::default`]: CRLF/LF transparent at the base diff,
+/// indentation changes ignored by move detection. See [`WhitespaceMode`]
+/// to tune either.
 ///
 /// Returned `DiffEntry` order is unspecified but deterministic.
 pub fn diff_with_moves(old: &str, new: &str) -> Vec<DiffEntry> {
@@ -155,31 +267,37 @@ pub fn diff_with_moves(old: &str, new: &str) -> Vec<DiffEntry> {
 
 /// Like [`diff_with_moves`] but with explicit configuration.
 pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<DiffEntry> {
-    use imara_diff::{sources, Algorithm, Diff, InternedInput};
+    use imara_diff::{Algorithm, Diff, InternedInput};
 
-    // Phase 1: raw line diff over un-normalised lines.
-    // TODO: replace with a TokenSource that ignores trailing `\r` so
-    // CRLF/LF-only differences do not show up here.
-    let input = InternedInput::new(sources::lines(old), sources::lines(new));
+    // Phase A: raw line diff. Lines are interned under the configured
+    // `base_whitespace` mode so CRLF/LF or indentation differences only
+    // surface as a diff when the user actually wants them to.
+    let input = InternedInput::new(
+        NormalisedLines::new(old, config.base_whitespace),
+        NormalisedLines::new(new, config.base_whitespace),
+    );
     let diff = Diff::compute(Algorithm::Histogram, &input);
 
     let old_lines_raw: Vec<&str> = old.lines().collect();
     let new_lines_raw: Vec<&str> = new.lines().collect();
 
-    // Phase 2: flat vectors of deleted / added lines tagged with line index
-    // and normalised content.
+    // Phase B: flat vectors of deleted / added lines tagged with line index
+    // and normalised content. Move detection normalises at least as
+    // leniently as the base diff.
+    let move_mode = config.effective_move_whitespace();
+
     let deleted: Vec<(usize, &str)> = old_lines_raw
         .iter()
         .enumerate()
         .filter(|(idx, _)| diff.is_removed(*idx as u32))
-        .map(|(idx, line)| (idx, line.trim()))
+        .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
         .collect();
 
     let added: Vec<(usize, &str)> = new_lines_raw
         .iter()
         .enumerate()
         .filter(|(idx, _)| diff.is_added(*idx as u32))
-        .map(|(idx, line)| (idx, line.trim()))
+        .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
         .collect();
 
     // Content-to-position index over added lines.

@@ -704,6 +704,7 @@ fn big_helper_render_document(doc: &Document, target: &mut Output) -> io::Result
 
     let cfg = MoveConfig {
         min_alphanumeric: 10_000,
+        ..MoveConfig::default()
     };
     let result = diff_with_moves_config(&old, &new, &cfg);
 
