@@ -1,0 +1,183 @@
+#+TITLE: Emacs Rendering Layer -- Design Notes
+#+DATE: 2026
+
+These notes capture architectural considerations for the Emacs-side rendering of
+move-diff output, gathered during early design brainstorming before any rendering
+code was written.  Read this before starting work on the Emacs dynamic module
+consumer or any diff UI code.
+
+* Reference: How existing tools work
+
+** ediff
+- Runs external =diff= on the two files; parses output into a flat vector of
+  "difference regions".  Each entry is a plain Emacs vector of /buffer positions/
+  (character offsets): =[a-begin-pt a-end-pt b-begin-pt b-end-pt ...]=.
+- There is no "kind" field.  The type (addition / deletion / change) is inferred
+  from whether each side's range is empty or not.
+- Fine (word-level) diffs are computed /lazily, per region, on demand/: ediff
+  takes the text of the matched region pair, writes them to temp files, re-runs
+  =diff= in word mode, then converts the output directly into Emacs /overlays/
+  placed on the live buffer text.
+- The coarse diff and fine diff are stored as two /independent flat arrays/
+  related by index.  There is no nested data structure.  The fine diff overlays
+  for region N live in a separate slot looked up with =ediff-get-fine-diff-vector=.
+
+** vdiff
+- Also runs external =diff=; parses into a flat list of hunk pairs.
+- Alignment padding ("phantom lines") is implemented via the =before-string=
+  overlay property: a multi-line propertized string of filler characters is
+  attached at the point where the gap needs to appear.  See
+  =vdiff--make-subtraction-string= and =vdiff--add-subtraction-overlay=.
+- Scroll synchronization is driven by a line-translation table
+  (=vdiff-session-line-maps=) that maps every logical line in buffer A to the
+  corresponding visual line in buffer B, accounting for all injected phantom
+  content.  A =window-scroll-functions= hook calls =vdiff--scroll-function= which
+  consults this table to reposition the other window.
+
+* Overlay mechanism: what is and is not possible
+
+** What overlays can do
+- =before-string= / =after-string= :: inject arbitrary propertized text before or
+  after the overlay's buffer span.  This text appears visually but has no buffer
+  position and cannot be edited.  This is how phantom/padding lines are
+  implemented.
+- =display= :: replace the display of the overlay's span entirely.
+- =face= :: apply a face to the underlying buffer text.
+- =line-prefix= :: prepend text to every screen line within the overlay.
+- =display-line-numbers-disable= :: suppress the native line number for a
+  specific buffer line.
+
+** Critical limitation: overlays cannot be nested inside =before-string=
+A =before-string= is a plain Emacs string, not buffer content.  The overlay
+machinery operates on buffer character positions only.  Therefore:
+
+#+BEGIN_QUOTE
+You cannot place an overlay on top of a =before-string=.  Any decoration that
+must appear inside a phantom block -- per-line highlights, inner diff padding,
+fake line numbers -- must be baked into the string itself as text properties
+before it is attached to the overlay.
+#+END_QUOTE
+
+This is the single most important constraint for the moved-block display design.
+
+* Displaying moved blocks: the double-phantom model
+
+The intended UX is:
+- A moved block should appear /twice/ as the user scrolls through the side-by-side
+  view:
+  1. At its /old position/ in the old-file buffer, paired with a phantom of the
+     new version in the new-file buffer.
+  2. At its /new position/ in the new-file buffer, paired with a phantom of the
+     old version in the old-file buffer.
+- At each occurrence, old and new code are side by side, with inner-diff
+  highlighting showing what changed during the move.
+
+** Two-renderer requirement
+Because one side is real buffer content and the other is a =before-string=
+phantom, the same logical content requires two completely different rendering
+strategies:
+
+#+BEGIN_SRC
+render_moved_block_real(block, inner_diff)  -> Vec<Overlay>
+    ;; places overlays and face/padding overlays on actual buffer characters
+
+render_moved_block_phantom(block, inner_diff) -> String
+    ;; builds a fully decorated string with padding lines,
+    ;; fake line numbers, and highlights baked in as text properties
+#+END_SRC
+
+Both renderers must produce output with the /exact same visual line count/, or
+scroll synchronization breaks.
+
+** Line count invariant
+For every inner addition on the real side that receives phantom padding, the
+phantom string must include a corresponding real content line (and vice versa).
+The total number of visual lines produced by both renderers for the same moved
+block must be identical.  This invariant must be maintained explicitly; Emacs will
+not enforce it.
+
+* The nested phantom problem
+
+A moved block may itself contain inner additions and deletions.  This creates a
+nesting situation:
+
+- On the /real side/: inner-diff alignment padding is applied as additional
+  =before-string= / =after-string= overlays stacked on the real buffer content.
+  This works fine -- multiple overlays can coexist at the same buffer position.
+- On the /phantom side/: the moved block is already a =before-string=.  Inner
+  alignment padding that would normally be another =before-string= overlay
+  /cannot/ be applied on top of it.  The inner padding lines must instead be
+  pre-computed and concatenated into the outer phantom string.
+
+Concretely: when building the phantom string for a moved block, you must iterate
+over the inner diff and interleave:
+- Content lines from the moved block (styled appropriately: dimmed for unchanged,
+  green/red for added/removed, highlighted for changed)
+- Padding lines for inner deletions (so the real side's content lines align)
+- Fake line numbers for every visible line
+
+All of this must be computed in a single pass before the =before-string= is
+attached.
+
+* Line numbers inside phantom blocks
+
+=display-line-numbers-mode= only numbers actual buffer lines.  Characters injected
+via =before-string= receive no line number in the gutter.
+
+Options:
+1. Disable =display-line-numbers-mode= in the diff buffers and implement a custom
+   line number margin.  Use the =line-prefix= overlay property on real lines to
+   inject fake line numbers, and bake line numbers into phantom strings as text.
+   This gives full control but requires reimplementing the number gutter.
+2. Use =display-line-numbers-disable= to suppress native numbers on real moved-block
+   lines and bake fake numbers into their =line-prefix= overlays, while also baking
+   numbers into phantom strings.  Less infrastructure but more bookkeeping.
+
+Either way, you must know the old-file and new-file line numbers at phantom
+construction time, not at display time.  This is available from the Rust diff
+output (=old_range=, =new_range= in the =Moved= change).
+
+* Implication for the Rust API / data layer
+
+The phantom renderer needs the /complete/ inner diff for a moved block available
+upfront, before the =before-string= string is constructed.  This is incompatible
+with ediff's lazy per-region fine-diff computation.
+
+Concretely: the Rust library must be able to provide the inner diff for a moved
+block (the line-level and word-level diffs within the block) eagerly, as part of
+the same call that returns the =Moved= change, or via a separate synchronous call
+before rendering begins.  You cannot defer the inner diff computation to a
+point after the phantom string has been attached to an overlay.
+
+* Scroll synchronization: the line-translation table
+
+As with vdiff, scroll synchronization requires a line-translation table that maps
+visual line numbers between the two buffers.  For moved blocks the table is more
+complex than vdiff's because:
+
+- Each moved block contributes phantom content at /two/ positions in each buffer
+  (once at the old location and once at the new location).
+- Inner-diff padding lines inside a moved block shift line numbers within the
+  block itself.
+
+The table must be recomputed whenever the diff is recomputed (i.e. when either
+buffer is edited).  vdiff does this in =vdiff--refresh-line-maps=; a similar
+function will be needed here.
+
+* Summary checklist for rendering work
+
+- [ ] Decide on line number strategy (custom gutter vs. hybrid =line-prefix=
+      approach) before writing any overlay code.
+- [ ] Implement =render_moved_block_real= -- overlays on real buffer content,
+      including inner-diff face overlays and alignment padding overlays.
+- [ ] Implement =render_moved_block_phantom= -- a single string builder that
+      interleaves content lines, padding lines, and fake line numbers as text
+      properties.
+- [ ] Add an assertion / test that both renderers produce the same visual line
+      count for the same input, to catch alignment bugs early.
+- [ ] Build the line-translation table, accounting for double-phantom positions
+      and inner-diff padding.
+- [ ] Implement the scroll hook using the translation table (modelled on
+      =vdiff--scroll-function=).
+- [ ] Ensure the Rust API delivers complete inner diff data before rendering
+      starts (no lazy computation possible for phantom side).

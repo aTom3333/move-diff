@@ -238,6 +238,20 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
 
     let mut block_candidates =
         enumerate_candidate_blocks(&deleted, &added, &content_to_added_pos, &config);
+    #[cfg(test)]
+    eprintln!("[DBG] deleted={} added={} candidates={}", deleted.len(), added.len(), block_candidates.len());
+    #[cfg(test)] {
+        for (i, (pos, content)) in deleted.iter().enumerate() {
+            eprintln!("[DBG]  deleted[{}]: pos={} content={:?}", i, pos, content);
+        }
+        for (i, (pos, content)) in added.iter().enumerate() {
+            eprintln!("[DBG]  added[{}]: pos={} content={:?}", i, pos, content);
+        }
+    }
+    #[cfg(test)]
+    for (i, c) in block_candidates.iter().enumerate() {
+        eprintln!("[DBG]  candidate[{}]: del_start={} add_start={} len={}", i, c.deleted_start, c.added_start, c.len);
+    }
     block_candidates.sort_by(|lhs, rhs| rhs.len.cmp(&lhs.len));
 
     let mut deleted_used = Vec::new();
@@ -254,6 +268,20 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
             .all(|(used_deleted, used_added)| !used_deleted && !used_added);
 
         if !free {
+            continue;
+        }
+
+        // Skip blocks with no representative line (all lines below the alphanumeric threshold).
+        // Such blocks are not eligible to form a move on their own; their lines will fall
+        // through to plain additions/deletions below.
+        let has_representative = deleted[candidate.deleted_start..]
+            .iter()
+            .take(candidate.len.into())
+            .any(|(_, line)| {
+                line.chars().filter(|c| c.is_alphanumeric()).count()
+                    >= config.min_alphanumeric
+            });
+        if !has_representative {
             continue;
         }
 
