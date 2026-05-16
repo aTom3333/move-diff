@@ -1,7 +1,8 @@
-use std::{collections::HashMap, fs, io, num::NonZeroUsize, ops::Range, path::Path};
+use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
-use imara_diff::{Algorithm, BasicLineDiffPrinter, Diff, InternedInput, UnifiedDiffConfig};
 use itertools::Itertools;
+
+pub mod render;
 
 // ---------------------------------------------------------------------------
 // Public types -- see algorithm-spec.org for the full data model.
@@ -391,27 +392,6 @@ fn enumerate_candidate_blocks<'a>(
     }
 
     candidates
-}
-
-// ---------------------------------------------------------------------------
-// Legacy helper (used by the CLI binary).  Prints a plain unified diff
-// without any move detection.  Kept as-is until the CLI is rewired to the
-// new API.
-// ---------------------------------------------------------------------------
-
-pub fn diff_files(before: &Path, after: &Path) -> io::Result<()> {
-    let before = fs::read_to_string(before)?;
-    let after = fs::read_to_string(after)?;
-
-    let input = InternedInput::new(before.as_str(), after.as_str());
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
-
-    let printer = BasicLineDiffPrinter(&input.interner);
-    let output = diff.unified_diff(&printer, UnifiedDiffConfig::default(), &input);
-    print!("{output}");
-
-    Ok(())
 }
 
 #[cfg(test)]

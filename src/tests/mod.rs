@@ -30,6 +30,7 @@ mod basic;
 mod crlf;
 mod modifications;
 mod moves;
+mod render;
 
 // ---------------------------------------------------------------------------
 // Helpers (`pick_*` prefix so they don't collide with the submodule names)
