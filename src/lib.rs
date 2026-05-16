@@ -260,12 +260,15 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     }
 
     // Remaining unused deleted lines become deletion hunks, grouped by
-    // file-line consecutiveness.
+    // file-line consecutiveness.  Note: filter MUST come before enumerate
+    // so that `idx` counts only unused entries; otherwise the chunk_by key
+    // collapses non-adjacent file lines into a single hunk, producing
+    // hunks whose `old_content.len()` no longer matches `old_range.len()`.
     for chunk in deleted
         .iter()
         .zip(deleted_used.iter())
+        .filter(|(_, used)| !**used)
         .enumerate()
-        .filter(|(_, (_, used))| !**used)
         .chunk_by(|(idx, (line, _))| line.0 as isize - *idx as isize)
         .into_iter()
         .map(|(_, group)| group.collect::<Vec<_>>())
@@ -289,12 +292,13 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         }));
     }
 
-    // Remaining unused added lines become addition hunks.
+    // Remaining unused added lines become addition hunks.  Same filter-
+    // before-enumerate ordering as above.
     for chunk in added
         .iter()
         .zip(added_used.iter())
+        .filter(|(_, used)| !**used)
         .enumerate()
-        .filter(|(_, (_, used))| !**used)
         .chunk_by(|(idx, (line, _))| line.0 as isize - *idx as isize)
         .into_iter()
         .map(|(_, group)| group.collect::<Vec<_>>())

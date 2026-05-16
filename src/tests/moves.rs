@@ -555,6 +555,123 @@ fn pipeline_beta_run(input: BetaInput) -> BetaOutput {
     }
 }
 
+/// Stranded deletions on either side of a moved block must be emitted as
+/// separate hunks, not merged into one.  Regression for the fall-through
+/// grouping bug where chunk_by's key formula collapsed non-adjacent leftover
+/// file lines into a single bogus hunk.
+///
+/// Setup: an anchor function and a 3-line move-block compete for the LCS.
+/// They cannot both be the LCS because their relative order flips between
+/// old and new.  The anchor wins (it is larger), so the move-block goes to
+/// delete+add and is detected as a move.  Two single-line deletions sit on
+/// either side of the move in old; after the move pass marks the move
+/// lines used, the leftover deletions are at non-consecutive file lines.
+/// Each must produce its own hunk, and each hunk's `old_content.len()`
+/// must match its `old_range.len()`.
+#[test]
+fn stranded_deletions_around_a_move_emit_separate_hunks() {
+    let old = "\
+fn deletion_at_top() { return special_top_marker_alpha(); }
+fn move_first_line_alpha() { do_alpha_first(); }
+fn move_second_line_beta() { do_beta_second(); }
+fn move_third_line_gamma() { do_gamma_third(); }
+fn deletion_at_bottom() { return special_bottom_marker_omega(); }
+fn anchor_keep_this_one(arg: AnchorArg) -> AnchorResult {
+    let stage_a = preprocess_anchor(arg);
+    let stage_b = transform_anchor(stage_a);
+    let stage_c = postprocess_anchor(stage_b);
+    finalise_anchor(stage_c)
+}
+";
+    // Anchor moves BEFORE the M-block in new -- this flips the relative
+    // order between old (M before anchor) and new (anchor before M), so
+    // the anchor and the M-block cannot co-exist in the LCS.  The larger
+    // anchor wins, the M-block becomes delete+add, and move detection
+    // surfaces it as a real move.
+    let new = "\
+fn anchor_keep_this_one(arg: AnchorArg) -> AnchorResult {
+    let stage_a = preprocess_anchor(arg);
+    let stage_b = transform_anchor(stage_a);
+    let stage_c = postprocess_anchor(stage_b);
+    finalise_anchor(stage_c)
+}
+fn move_first_line_alpha() { do_alpha_first(); }
+fn move_second_line_beta() { do_beta_second(); }
+fn move_third_line_gamma() { do_gamma_third(); }
+fn added_new_function() { brand_new_logic(); }
+";
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let result = diff_with_moves(old, new);
+
+    let mv = pick_moves(&result);
+    let dels = pick_deletions(&result);
+    let adds = pick_additions(&result);
+
+    assert_eq!(mv.len(), 1, "expected exactly one move (3 lines), got {result:#?}");
+    assert_eq!(
+        dels.len(),
+        2,
+        "expected TWO separate deletion hunks (top and bottom); merging \
+         them into one is the chunk_by bug.  got {result:#?}"
+    );
+    assert_eq!(adds.len(), 1, "expected exactly one addition (the new function)");
+
+    let top = dels
+        .iter()
+        .find(|d| d.old_content.iter().any(|l| l.contains("deletion_at_top")))
+        .expect("top deletion missing");
+    let bottom = dels
+        .iter()
+        .find(|d| d.old_content.iter().any(|l| l.contains("deletion_at_bottom")))
+        .expect("bottom deletion missing");
+    assert!(
+        !top.old_content.iter().any(|l| l.contains("deletion_at_bottom")),
+        "top deletion must not contain bottom content: {top:#?}"
+    );
+    assert!(
+        !bottom.old_content.iter().any(|l| l.contains("deletion_at_top")),
+        "bottom deletion must not contain top content: {bottom:#?}"
+    );
+
+    // Per-hunk invariants: range length matches content length, and every
+    // line in old_content sits at the file position the range claims.
+    for h in pick_hunks(&result) {
+        if !h.old_content.is_empty() {
+            assert_eq!(
+                h.old_content.len(),
+                h.old_range.len(),
+                "old_content length must match old_range length: {h:#?}"
+            );
+            for (k, line) in h.old_content.iter().enumerate() {
+                let file_idx = h.old_range.start - 1 + k;
+                assert_eq!(
+                    line,
+                    old_lines[file_idx],
+                    "old_content[{k}] of hunk at {:?} must equal old file line {}",
+                    h.old_range, file_idx + 1,
+                );
+            }
+        }
+        if !h.new_content.is_empty() {
+            assert_eq!(
+                h.new_content.len(),
+                h.new_range.len(),
+                "new_content length must match new_range length: {h:#?}"
+            );
+            for (k, line) in h.new_content.iter().enumerate() {
+                let file_idx = h.new_range.start - 1 + k;
+                assert_eq!(
+                    line,
+                    new_lines[file_idx],
+                    "new_content[{k}] of hunk at {:?} must equal new file line {}",
+                    h.new_range, file_idx + 1,
+                );
+            }
+        }
+    }
+}
+
 /// With an impossibly high `min_alphanumeric` threshold, no block qualifies
 /// as a move.  The relocated smaller block falls through to exactly one
 /// deletion and one addition; the larger anchor stays unchanged and must
