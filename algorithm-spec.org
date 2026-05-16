@@ -328,6 +328,18 @@ alphanumeric characters (default: 3).  This prevents lone =}=, blank lines,
 or separator comments from forming a move on their own; they may still be
 part of a larger block.
 
+*** Phase G: minimum-size filter
+Discard candidate blocks shorter than =min_move_lines= (default: 2).
+Single-line "moves" of identical content -- a function call shifted by a
+couple of lines inside its enclosing function, for example -- are noise
+for a code reviewer: the content is unchanged and the position shift is
+not interesting on its own.  Per [[* Design intent]], such content should be
+treated as unchanged, not flagged.
+
+The filtered-out blocks' lines are /still marked as used/, so they do not
+fall through to additions and deletions either.  They simply do not appear
+in the output, exactly as if they had been LCS-anchored by Phase A.
+
 *** Output assembly
 Lines still unclaimed after selection are emitted as =LineHunk= entries:
 - pure additions: =old_range.is_empty()=, =new_content= populated;
@@ -364,6 +376,11 @@ struct MoveConfig {
     /// Minimum alphanumeric character count for a "representative" line.
     /// Default: 3.
     min_alphanumeric: usize,
+
+    /// Minimum number of lines for a move block to be reported.  Smaller
+    /// candidates are discarded by Phase G (their lines are marked used
+    /// and do not fall through to additions/deletions).  Default: 3.
+    min_move_lines: usize,
 
     /// Similarity threshold for modified-move pairing, in [0.0, 1.0].
     /// Pairs below this are not eligible.  Default: TBD (likely 0.5).
