@@ -288,9 +288,23 @@ own slice and the other side. This guard does two things at once:
   in the whole file" metric would starve smaller hunks because their
   per-hunk improvement could not beat the global maximum.
 
-Sliders cannot grab lines that imara classified as kept (LCS). The set
-of file lines in delete/add changes only by trading boundary lines with
-their identical-content neighbours.
+Slider mechanics, per side: a slider is a contiguous run of changed
+records on ONE side whose boundary is ambiguous (top or bottom record is
+identical, under the equality relation, to the LCS-kept neighbour just
+outside the run). Sliding by one trades two records WITHIN THE SAME
+SIDE: the boundary record is unmarked (becomes LCS-kept in its
+neighbour's place), and the just-outside record is marked changed. The
+cardinality of changed records on this side is preserved; the LCS
+pairing remains valid because the two traded records are equivalent
+under the equality relation. The other side is not modified during a
+slide pass -- a cursor is walked in lockstep with the slid group on
+this side, used only to detect when sliding aligns the group with a
+same-position change group on the other side, never to flip flags on
+that side. The pass is then run a second time with the sides swapped.
+
+Sliders can and do grab LCS-kept lines -- that is the trade. What is
+preserved is content equivalence at the boundary, not a prohibition on
+touching LCS lines.
 
 **Considered alternative: post-pairing sliders.** Instead of sliding
 each hunk against the union of the other side's content, first pair
@@ -409,16 +423,35 @@ or separator comments from forming a move on their own; they may still be
 part of a larger block.
 
 *** Minimum move-size filter
-Discard candidate blocks shorter than =min_move_lines= (default: 2).
-Single-line "moves" of identical content -- a function call shifted by a
-couple of lines inside its enclosing function, for example -- are noise
-for a code reviewer: the content is unchanged and the position shift is
-not interesting on its own.  Per [[* Design intent]], such content should be
-treated as unchanged, not flagged.
+Ignore candidate blocks shorter than =min_move_lines= (default: 2)
+during candidate enumeration: they are not considered as moves at all.
 
-The filtered-out blocks' lines are /still marked as used/, so they do not
-fall through to additions and deletions either.  They simply do not appear
-in the output, exactly as if they had been LCS-anchored by the base diff.
+The rationale is /coincidental content match/, not aesthetic shift
+preference.  Short fragments of code -- think =if (ptr == nullptr)
+return false;= or a closing brace plus blank line -- recur in many
+unrelated places in a real source file.  A commit that genuinely
+deletes such a fragment at one site and genuinely adds it at an
+unrelated site has performed two independent edits, not a move.  The
+naive content-match enumerator would happily report them as a move and
+draw the reviewer's eye to a non-existent relocation.  Requiring at
+least =min_move_lines= consecutive matching lines makes the candidate
+"long enough that the match is unlikely to be coincidence" --
+essentially a uniqueness gate by length.
+
+Critically, the lines of such too-small candidate blocks are NOT
+suppressed.  They fall through to additions and deletions like any
+other unclaimed delete/add lines.  The tool's invariant is: every line
+of OLD is either unchanged, deleted, or the source of a move; every
+line of NEW is either unchanged, added, or the destination of a move.
+Nothing is silently hidden.  Hiding content would betray the design
+intent (see [[* Design intent]]) -- the goal is to direct attention, not
+to withhold information.
+
+In implementation terms: the filter is applied at candidate
+*enumeration* time, by skipping candidates below the threshold, rather
+than at candidate *selection* time by discarding-but-marking-used.
+This keeps the line classification clean: every line ends up in
+exactly one of {unchanged, delete, add, move-source, move-destination}.
 
 *** Output assembly
 Lines still unclaimed after selection are emitted as =LineHunk= entries:
@@ -457,10 +490,11 @@ struct MoveConfig {
     /// Default: 3.
     min_alphanumeric: usize,
 
-    /// Minimum number of lines for a move block to be reported.  Smaller
-    /// candidates are discarded by the minimum move-size filter (their
-    /// lines are marked used and do not fall through to additions or
-    /// deletions).  Default: 2.
+    /// Minimum number of lines for a move block to be considered.
+    /// Candidates shorter than this are not enumerated at all, so their
+    /// lines fall through to additions/deletions like any other
+    /// unclaimed delete/add lines (NOT hidden from the output).
+    /// Default: 2.
     min_move_lines: usize,
 
     /// Whitespace lenience used by the base line diff. See
@@ -586,8 +620,7 @@ entries are themselves fully populated).
 
 ** Visual line count matching
 Phantom rendering and real-side rendering must produce the /same visual line
-count/ for the same block, or scroll synchronisation breaks.  Unlike the
-row-aligned representation discussed in earlier drafts, the hunk-based
+count/ for the same block, or scroll synchronisation breaks.  The hunk-based
 =inner_line_diff= does /not/ structurally encode this invariant: the
 renderer is responsible for padding each side so that totals match,
 typically by emitting =max(hunk.old_content.len(), hunk.new_content.len())=

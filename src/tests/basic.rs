@@ -117,8 +117,12 @@ fn lookup_user_settings(user_id: UserId) -> Settings {
     }
 }
 
-/// An entirely rewritten function is NOT a move.  The old content is a
-/// deletion; the new content is an addition; nothing crosses sides.
+/// An entirely rewritten function is NOT a move: the old and new content
+/// share no lines.  Imara emits one hunk covering both sides at the same
+/// locus, and the output-assembly phase groups it into a single modification
+/// `LineHunk` (same line count on both sides, pairs cleanly).  No
+/// `MoveHunk`, and old content does not leak into the new side or vice
+/// versa.
 #[test]
 fn full_rewrite_is_not_reported_as_move() {
     let old = "\
@@ -138,35 +142,34 @@ fn modern_evaluate_metric(input: &ModernInput) -> ModernMetric {
     let result = diff_with_moves(old, new);
 
     assert!(pick_moves(&result).is_empty());
-    let dels = pick_deletions(&result);
-    let adds = pick_additions(&result);
-    assert_eq!(dels.len(), 1);
-    assert_eq!(adds.len(), 1);
+    let mods = pick_mods(&result);
+    assert_eq!(
+        mods.len(),
+        1,
+        "expected one grouped modification, got {result:#?}"
+    );
+    assert!(pick_additions(&result).is_empty());
+    assert!(pick_deletions(&result).is_empty());
+
+    let m = mods[0];
     assert!(
-        dels[0]
-            .old_content
+        m.old_content
             .iter()
             .any(|l| l.contains("fn legacy_compute_score"))
     );
     assert!(
-        adds[0]
-            .new_content
+        m.new_content
             .iter()
             .any(|l| l.contains("fn modern_evaluate_metric"))
     );
-
-    for entry in &result {
-        if let DiffEntry::Hunk(h) = entry {
-            assert!(
-                !h.new_content.iter().any(|l| l.contains("legacy_extract")),
-                "legacy content must not leak into new_content"
-            );
-            assert!(
-                !h.old_content.iter().any(|l| l.contains("modern_extract")),
-                "modern content must not leak into old_content"
-            );
-        }
-    }
+    assert!(
+        !m.new_content.iter().any(|l| l.contains("legacy_extract")),
+        "legacy content must not leak into new_content"
+    );
+    assert!(
+        !m.old_content.iter().any(|l| l.contains("modern_extract")),
+        "modern content must not leak into old_content"
+    );
 }
 
 #[test]

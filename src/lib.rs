@@ -191,95 +191,93 @@ fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
     }
 }
 
-/// A line that the base diff classified as deleted or added, tagged
-/// with its 0-based position in the source file. `content` is the
-/// move-mode-normalised form (a slice of the original input).
+/// Per-line classification used by the slider phase. After the base
+/// diff, every source line on each side is either matched against a
+/// line on the other side ([`Tag::Unchanged`]) or unmatched
+/// ([`Tag::Changed`]). The later move-detection phase promotes some
+/// [`Tag::Changed`] entries to [`Tag::Moved`] on both sides in lockstep
+/// pairs. Sliders run before move detection, so they only see
+/// [`Tag::Unchanged`] and [`Tag::Changed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // `Moved` is reserved for the upcoming move-detection refactor.
+enum Tag {
+    Unchanged,
+    Changed,
+    Moved,
+}
+
+/// One source line with its current classification. The slider phase
+/// works on a /dense/ array (one [`TaggedLine`] per source line, in
+/// file order). `content` is the move-mode-normalised form (a slice
+/// of the original input).
+///
+/// Sliding redistributes [`Tag`]s within an array while preserving the
+/// cardinality of [`Tag::Changed`] on that side. See
+/// `algorithm-spec.org` ("Slider mechanics, per side") for the model.
+#[derive(Clone, Copy, Debug)]
+struct TaggedLine<'a> {
+    tag: Tag,
+    content: &'a str,
+}
+
+/// Sparse view of one side's [`Tag::Changed`] entries: a line's
+/// position in the source file paired with its content. Downstream of
+/// the slider phase (candidate enumeration, output assembly) finds
+/// this shape easier to work with than the dense [`TaggedLine`] array.
 #[derive(Clone, Copy, Debug)]
 struct IndexedLine<'a> {
     file_idx: usize,
     content: &'a str,
 }
 
-/// Slider direction. A hunk can shift down (its first entry leaves, a
-/// new entry appears just below) or up (its last entry leaves, a new
-/// entry appears just above), provided the boundary line has the same
-/// content as the line it's trading with.
+/// Slider direction.
 #[derive(Clone, Copy)]
 enum SlideDir {
     Down,
     Up,
 }
 
-/// A half-open range `[start, end)` of positions in `subject` covered by
-/// one slider hunk -- a maximal run with consecutive file indices.
+/// A half-open range `[start, end)` of positions in a [`TaggedLine`]
+/// array covering one slider hunk -- a maximal run of [`Tag::Changed`]
+/// entries.
 #[derive(Clone, Copy)]
 struct Hunk {
     start: usize,
     end: usize,
 }
 
-impl Hunk {
-    fn len(&self) -> usize {
-        self.end - self.start
-    }
-}
-
-/// A legal slide on a hunk. Produced by [`propose_slide`] (pure), then
-/// scored by [`metric_after_slide`] and (if it improves the metric)
-/// committed by [`apply_slide`].
+/// A candidate slide: a hunk and the direction it would shift by one.
 #[derive(Clone, Copy)]
-struct SlideOp<'a> {
+struct SlideOp {
     hunk: Hunk,
     direction: SlideDir,
-    /// The line being traded in: replaces the boundary entry that the
-    /// slide moves out of the hunk.
-    new_entry: IndexedLine<'a>,
 }
 
-/// Longest run of consecutive content-equal lines that, on the `other`
-/// side, also have consecutive file indices. This is the metric a slide
+/// Longest run of content-equal lines that, on the `other` side, is
+/// also a run of [`Tag::Changed`] entries. This is the metric a slide
 /// is judged by: it directly reflects the longest move candidate that
-/// move detection would find on this hunk's slice.
+/// move detection would find for this hunk's slice.
 ///
-/// **Invariant:** `subject` must be a single hunk -- a slice whose file
-/// indices already increment by 1. Callers pass `&full_subject[hunk.start..hunk.end]`.
-/// Because of that, the subject-side file-idx consecutiveness check is
-/// implicit and only the `other` side needs the explicit check (its
-/// slice spans multiple hunks, separated by gaps).
-///
-/// `other_by_content` is a precomputed index from content -> positions in
-/// `other`. It lets us skip every `j` whose content can't match
-/// `subject[i]` -- a huge speedup when most lines are unique (typical for
-/// source code).
+/// `other_by_content` maps each content string to the positions in
+/// `other` where a [`Tag::Changed`] entry has that content. Lets the
+/// inner loop skip every position whose content can't match.
 fn longest_consecutive_match(
-    subject: &[IndexedLine],
-    other: &[IndexedLine],
-    other_by_content: &HashMap<&str, Vec<usize>>,
-) -> usize {
-    longest_consecutive_match_with(subject.len(), |i| subject[i], other, other_by_content)
-}
-
-/// Variant of [`longest_consecutive_match`] that reads the subject hunk
-/// through a closure. Lets the caller score a hypothetical hunk (e.g.
-/// the post-slide state) without materialising it -- the closure can
-/// substitute the swapped-in entry at the freed slot.
-fn longest_consecutive_match_with<'a>(
-    subject_len: usize,
-    subject_at: impl Fn(usize) -> IndexedLine<'a>,
-    other: &[IndexedLine<'a>],
+    subject: &[TaggedLine],
+    hunk: Hunk,
+    other: &[TaggedLine],
     other_by_content: &HashMap<&str, Vec<usize>>,
 ) -> usize {
     let mut best = 0;
-    for i in 0..subject_len {
-        let Some(candidates) = other_by_content.get(subject_at(i).content) else {
+    for i in hunk.start..hunk.end {
+        let Some(candidates) = other_by_content.get(subject[i].content) else {
             continue;
         };
         for &j in candidates {
             let mut k = 0;
-            while i + k < subject_len
+            while i + k < hunk.end
                 && j + k < other.len()
-                && subject_at(i + k).content == other[j + k].content
-                && (k == 0 || other[j + k].file_idx == other[j + k - 1].file_idx + 1)
+                && other[j + k].tag == Tag::Changed
+                && subject[i + k].content == other[j + k].content
             {
                 k += 1;
             }
@@ -291,228 +289,178 @@ fn longest_consecutive_match_with<'a>(
     best
 }
 
-/// Pure: examine the boundary of `subject[hunk.start..hunk.end]` in
-/// `direction` and return the slide that would happen there if the
-/// slider condition (boundary content matches the line being traded in)
-/// holds. Reads only; does not consult `other`. Only checks *legality*;
-/// whether the slide is *beneficial* is decided elsewhere by comparing
-/// [`metric_after_slide`] against the current baseline.
-fn propose_slide<'a>(
-    subject: &[IndexedLine<'a>],
-    hunk: Hunk,
-    direction: SlideDir,
-    source_lines: &'a [&'a str],
-    mode: WhitespaceMode,
-) -> Option<SlideOp<'a>> {
-    let hunk_slice = &subject[hunk.start..hunk.end];
-    let first_fi = hunk_slice.first().unwrap().file_idx;
-    let last_fi = hunk_slice.last().unwrap().file_idx;
-
-    let (boundary_content, target_fi) = match direction {
+/// Return the slide on `hunk` in `direction` if it is legal: the
+/// LCS-kept neighbour just outside the run must have the same content
+/// as the boundary record being released. Pure -- no mutation, no
+/// scoring.
+fn propose_slide(subject: &[TaggedLine], hunk: Hunk, direction: SlideDir) -> Option<SlideOp> {
+    match direction {
         SlideDir::Down => {
-            let target = last_fi
-                .checked_add(1)
-                .filter(|fi| *fi < source_lines.len())?;
-            (hunk_slice.first().unwrap().content, target)
+            if hunk.end >= subject.len() || subject[hunk.end].tag != Tag::Unchanged {
+                return None;
+            }
+            if subject[hunk.start].content != subject[hunk.end].content {
+                return None;
+            }
         }
         SlideDir::Up => {
-            let target = first_fi.checked_sub(1)?;
-            (hunk_slice.last().unwrap().content, target)
+            if hunk.start == 0 || subject[hunk.start - 1].tag != Tag::Unchanged {
+                return None;
+            }
+            if subject[hunk.start - 1].content != subject[hunk.end - 1].content {
+                return None;
+            }
         }
-    };
-
-    let target_content = normalise_line(source_lines[target_fi], mode);
-    if boundary_content != target_content {
-        return None;
     }
-
-    Some(SlideOp {
-        hunk,
-        direction,
-        new_entry: IndexedLine {
-            file_idx: target_fi,
-            content: target_content,
-        },
-    })
+    Some(SlideOp { hunk, direction })
 }
 
-/// Pure: score the hunk's slice as it *would* look if `op` were applied.
-/// Substitutes the swapped-in entry at the freed slot via a closure --
-/// no allocation, no mutation of `subject`.
-fn metric_after_slide(
-    subject: &[IndexedLine],
-    op: &SlideOp,
-    other: &[IndexedLine],
-    other_by_content: &HashMap<&str, Vec<usize>>,
-) -> usize {
-    let hunk_len = op.hunk.len();
-    let hunk_start = op.hunk.start;
-    longest_consecutive_match_with(
-        hunk_len,
-        |i| match op.direction {
-            // Slide-down: trial[hunk] = subject[start+1..end] ++ [new_entry].
-            SlideDir::Down => {
-                if i + 1 == hunk_len {
-                    op.new_entry
-                } else {
-                    subject[hunk_start + i + 1]
-                }
-            }
-            // Slide-up:   trial[hunk] = [new_entry] ++ subject[start..end-1].
-            SlideDir::Up => {
-                if i == 0 {
-                    op.new_entry
-                } else {
-                    subject[hunk_start + i - 1]
-                }
-            }
-        },
-        other,
-        other_by_content,
-    )
-}
-
-/// Apply `op` in place. Shifts the entries inside the hunk by one slot
-/// (`copy_within`) and overwrites the freed slot with `new_entry`.
-/// Touches no entry outside the hunk; the length of `subject` is
-/// unchanged.
-fn apply_slide<'a>(subject: &mut [IndexedLine<'a>], op: &SlideOp<'a>) {
-    let Hunk { start, end } = op.hunk;
+/// Where the hunk would land after `op` is applied, accounting for a
+/// possible merge with an adjacent [`Tag::Changed`] run. Pure -- no
+/// mutation.
+fn hunk_after_slide(subject: &[TaggedLine], op: &SlideOp) -> Hunk {
     match op.direction {
         SlideDir::Down => {
-            subject.copy_within(start + 1..end, start);
-            subject[end - 1] = op.new_entry;
+            let start = op.hunk.start + 1;
+            let mut end = op.hunk.end + 1;
+            while end < subject.len() && subject[end].tag == Tag::Changed {
+                end += 1;
+            }
+            Hunk { start, end }
         }
         SlideDir::Up => {
-            subject.copy_within(start..end - 1, start + 1);
-            subject[start] = op.new_entry;
+            let end = op.hunk.end - 1;
+            let mut start = op.hunk.start - 1;
+            while start > 0 && subject[start - 1].tag == Tag::Changed {
+                start -= 1;
+            }
+            Hunk { start, end }
         }
     }
 }
 
-/// Iterator over the maximal runs of consecutive file indices in
-/// `subject`. Each yielded `Hunk` covers one such run, in left-to-right
-/// order.
-fn hunk_ranges<'a>(subject: &'a [IndexedLine<'a>]) -> impl Iterator<Item = Hunk> + 'a {
-    let mut start = 0;
-    std::iter::from_fn(move || {
-        if start >= subject.len() {
-            return None;
+/// Apply `op` in place: flip the two boundary tags. The boundary
+/// record on this side becomes [`Tag::Unchanged`] (joins the LCS in
+/// its identical-content neighbour's place), and the neighbour just
+/// outside the run becomes [`Tag::Changed`]. Cardinality of
+/// [`Tag::Changed`] on this side is preserved.
+fn apply_slide(subject: &mut [TaggedLine], op: &SlideOp) {
+    match op.direction {
+        SlideDir::Down => {
+            subject[op.hunk.start].tag = Tag::Unchanged;
+            subject[op.hunk.end].tag = Tag::Changed;
         }
-        let mut end = start + 1;
-        while end < subject.len() && subject[end - 1].file_idx + 1 == subject[end].file_idx {
-            end += 1;
-        }
-        let hunk = Hunk { start, end };
-        start = end;
-        Some(hunk)
-    })
-}
-
-/// Visit every hunk and apply its best beneficial slides. Returns
-/// `true` if any slide was applied across the pass.
-///
-/// Safety of mid-iteration mutation: a slide shifts entries strictly
-/// inside the hunk's `[start, end)` vec range and writes one new entry
-/// in the freed slot. Length is unchanged, and any vec position outside
-/// that range still refers to the same entry it did before. So hunks
-/// collected up-front keep pointing at the right entries even after we
-/// mutate `subject` for an earlier hunk.
-///
-/// Two hunks may merge in the file-index sense after a slide (if A's
-/// new last_fi becomes contiguous with B's first_fi). The current pass
-/// keeps treating them as separate; the merge surfaces on the next
-/// outer pass when the hunk walk is redone. That's a missed opportunity
-/// within the current pass, not a correctness bug.
-fn try_apply_slides_pass<'a>(
-    subject: &mut [IndexedLine<'a>],
-    other: &[IndexedLine<'a>],
-    other_by_content: &HashMap<&str, Vec<usize>>,
-    source_lines: &'a [&'a str],
-    mode: WhitespaceMode,
-) -> bool {
-    // Collect first so the immutable borrow on `subject` from
-    // `hunk_ranges` is released before we start mutating.
-    let hunks: Vec<Hunk> = hunk_ranges(subject).collect();
-    let mut any_applied = false;
-    for hunk in hunks {
-        if saturate_hunk(subject, hunk, other, other_by_content, source_lines, mode) {
-            any_applied = true;
+        SlideDir::Up => {
+            subject[op.hunk.start - 1].tag = Tag::Changed;
+            subject[op.hunk.end - 1].tag = Tag::Unchanged;
         }
     }
-    any_applied
 }
 
-/// Saturate one hunk: from the current state, take as many beneficial
-/// slides as possible in each direction (saturating one direction
-/// before switching to the other). Returns `true` if any slide strictly
-/// improved the per-hunk metric.
-///
-/// Multi-line slide chains saturate within their own direction before
-/// we switch. The strict-improvement guard (metric bounded by
-/// `min(hunk_len, other_len)`) guarantees the inner `while let`
-/// terminates. `current > baseline` is equivalent to "at least one
-/// slide was applied" because every applied slide strictly increases
-/// the metric.
-fn saturate_hunk<'a>(
-    subject: &mut [IndexedLine<'a>],
+/// Build a content index: map each line's content to the positions in
+/// `subject` where a [`Tag::Changed`] entry has that content.
+fn build_content_index<'a>(subject: &[TaggedLine<'a>]) -> HashMap<&'a str, Vec<usize>> {
+    let mut idx: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, t) in subject.iter().enumerate() {
+        if t.tag == Tag::Changed {
+            idx.entry(t.content).or_default().push(i);
+        }
+    }
+    idx
+}
+
+/// Saturate one hunk: take as many beneficial slides as possible in
+/// each direction (saturating one direction before switching to the
+/// other). Returns the final hunk position. Multi-line slide chains
+/// and merges with adjacent [`Tag::Changed`] runs are absorbed within
+/// this call.
+fn saturate_hunk(
+    subject: &mut [TaggedLine],
     hunk: Hunk,
-    other: &[IndexedLine<'a>],
+    other: &[TaggedLine],
     other_by_content: &HashMap<&str, Vec<usize>>,
-    source_lines: &'a [&'a str],
-    mode: WhitespaceMode,
-) -> bool {
-    let baseline =
-        longest_consecutive_match(&subject[hunk.start..hunk.end], other, other_by_content);
-    let mut current = baseline;
+) -> Hunk {
+    let mut current = longest_consecutive_match(subject, hunk, other, other_by_content);
+    let mut current_hunk = hunk;
 
     for direction in [SlideDir::Down, SlideDir::Up] {
-        while let Some(op) = propose_slide(subject, hunk, direction, source_lines, mode) {
-            let trial = metric_after_slide(subject, &op, other, other_by_content);
+        while let Some(op) = propose_slide(subject, current_hunk, direction) {
+            let predicted = hunk_after_slide(subject, &op);
+            let trial = longest_consecutive_match(subject, predicted, other, other_by_content);
             if trial <= current {
                 break;
             }
             apply_slide(subject, &op);
+            current_hunk = predicted;
             current = trial;
         }
     }
 
-    current > baseline
+    current_hunk
 }
 
-/// Slider redistribution: shift hunk boundaries to improve per-hunk
-/// alignment with `other`. The metric is /per hunk/ -- comparing the
-/// longest aligned run between this hunk's slice and `other`, before
-/// vs after the slide -- so smaller hunks aren't starved by a much
-/// larger move elsewhere in the file. A slide is applied only when it
-/// strictly improves that metric, which also kills oscillation: a
-/// `}`-boundary hunk can usually slide in either direction, and without
-/// the strict guard the algorithm would loop applying then reversing
-/// one of those slides.
-fn apply_sliders<'a>(
-    subject: &mut [IndexedLine<'a>],
-    other: &[IndexedLine<'a>],
-    source_lines: &'a [&'a str],
-    mode: WhitespaceMode,
-) {
-    // Build the content index of `other` once; reused for every
-    // slide-attempt's metric check.
-    let mut other_by_content: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (idx, entry) in other.iter().enumerate() {
-        other_by_content.entry(entry.content).or_default().push(idx);
-    }
+/// Visit every hunk in `subject` left-to-right and apply its
+/// beneficial slides. Returns `true` if any slide was applied.
+///
+/// Hunks are re-found incrementally as we walk: after each hunk is
+/// saturated we resume scanning at the saturated hunk's final `end`,
+/// so a hunk that merged with a downstream neighbour during sliding
+/// isn't visited again (its lines are now part of the merged hunk's
+/// saturated result).
+fn try_apply_slides_pass(
+    subject: &mut [TaggedLine],
+    other: &[TaggedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> bool {
+    let mut any_applied = false;
+    let mut cursor = 0;
+    while cursor < subject.len() {
+        while cursor < subject.len() && subject[cursor].tag != Tag::Changed {
+            cursor += 1;
+        }
+        if cursor >= subject.len() {
+            break;
+        }
+        let mut end = cursor + 1;
+        while end < subject.len() && subject[end].tag == Tag::Changed {
+            end += 1;
+        }
+        let hunk = Hunk { start: cursor, end };
 
-    // Each pass visits every hunk and fully slides it until no further
-    // slide improves the per-hunk metric (multi-line slide chains are
-    // handled by the inner loop in `try_apply_slides_pass`). The outer
-    // cap exists only because slides on one hunk can occasionally merge
-    // it with an adjacent hunk in the file-index sense, which exposes
-    // the merged hunk for further sliding on the NEXT pass when the
-    // hunk walk is redone. In practice this triggers a single
-    // additional pass at most; the cap is defensive.
+        let final_hunk = saturate_hunk(subject, hunk, other, other_by_content);
+        if final_hunk.start != hunk.start || final_hunk.end != hunk.end {
+            any_applied = true;
+        }
+        cursor = final_hunk.end;
+    }
+    any_applied
+}
+
+/// Slider redistribution on one side: shift hunk boundaries to improve
+/// per-hunk alignment with `other`. The metric is per-hunk -- comparing
+/// the longest aligned run between this hunk and `other`, before vs
+/// after each candidate slide -- so smaller hunks aren't starved by a
+/// much larger move elsewhere in the file. A slide is applied only
+/// when it strictly improves the metric, which also kills oscillation:
+/// a `}`-boundary hunk can usually slide in either direction, and
+/// without the strict guard the algorithm would loop.
+///
+/// Runs on ONE side (the `subject`); `other` is read-only here. The
+/// caller is expected to invoke this twice with the sides swapped.
+/// See `algorithm-spec.org` ("Slider mechanics, per side").
+fn apply_sliders(subject: &mut [TaggedLine], other: &[TaggedLine]) {
+    let other_by_content = build_content_index(other);
+
+    // Most files converge in one pass: multi-line chains and merges
+    // with adjacent runs are absorbed as a hunk slides. The outer cap
+    // defends against the edge case where a slide on hunk A brings its
+    // boundary flush against hunk B without merging -- they're an
+    // adjacent pair that would parse as one Changed run on a fresh
+    // scan, opening up new slide opportunities not visible on the
+    // first pass.
     const MAX_SLIDER_PASSES: usize = 8;
     for _ in 0..MAX_SLIDER_PASSES {
-        if !try_apply_slides_pass(subject, other, &other_by_content, source_lines, mode) {
+        if !try_apply_slides_pass(subject, other, &other_by_content) {
             break;
         }
     }
@@ -607,42 +555,70 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     let old_lines_raw: Vec<&str> = old.lines().collect();
     let new_lines_raw: Vec<&str> = new.lines().collect();
 
-    // Move-detection normalisation: flat vectors of deleted / added lines
-    // tagged with line index and normalised content. Move detection
-    // normalises at least as leniently as the base diff.
+    // Move-detection normalisation. Move detection normalises at least
+    // as leniently as the base diff.
     let move_mode = config.effective_move_whitespace();
 
-    let mut deleted: Vec<IndexedLine> = old_lines_raw
+    // Dense per-line classification for the slider phase. One
+    // `TaggedLine` per source line on each side: `Tag::Changed` for
+    // lines imara classified as delete/add, `Tag::Unchanged` for LCS-
+    // kept lines. Sliders mutate these arrays in place.
+    let tag_for = |is_changed: bool| {
+        if is_changed {
+            Tag::Changed
+        } else {
+            Tag::Unchanged
+        }
+    };
+    let mut tagged_old: Vec<TaggedLine> = old_lines_raw
         .iter()
         .enumerate()
-        .filter(|(idx, _)| diff.is_removed(*idx as u32))
-        .map(|(idx, line)| IndexedLine {
-            file_idx: idx,
+        .map(|(idx, line)| TaggedLine {
+            tag: tag_for(diff.is_removed(idx as u32)),
+            content: normalise_line(line, move_mode),
+        })
+        .collect();
+    let mut tagged_new: Vec<TaggedLine> = new_lines_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| TaggedLine {
+            tag: tag_for(diff.is_added(idx as u32)),
             content: normalise_line(line, move_mode),
         })
         .collect();
 
-    let mut added: Vec<IndexedLine> = new_lines_raw
+    // Slider redistribution. Where imara left a slidable boundary --
+    // the boundary record on this side is identical (under the
+    // equivalence relation) to its LCS-kept neighbour just outside the
+    // run -- shift the hunk by one if that brings its boundary content
+    // to a file position where the OTHER side has a matching entry.
+    // Run once per side: each call only mutates `subject`, and the
+    // pair of calls between them redistribute boundaries on both
+    // sides.
+    apply_sliders(&mut tagged_new, &tagged_old);
+    apply_sliders(&mut tagged_old, &tagged_new);
+
+    // Project the slid dense arrays to sparse `IndexedLine` vectors
+    // for the downstream pipeline (candidate enumeration, output
+    // assembly) which still consumes that shape.
+    let deleted: Vec<IndexedLine> = tagged_old
         .iter()
         .enumerate()
-        .filter(|(idx, _)| diff.is_added(*idx as u32))
-        .map(|(idx, line)| IndexedLine {
+        .filter(|(_, t)| t.tag == Tag::Changed)
+        .map(|(idx, t)| IndexedLine {
             file_idx: idx,
-            content: normalise_line(line, move_mode),
+            content: t.content,
         })
         .collect();
-
-    // Slider redistribution. Where imara left a slidable
-    // boundary -- the first line of a hunk shares content with the line
-    // just below the hunk, or the last line shares content with the line
-    // just above -- shift the hunk by one if that brings its boundary
-    // content to a file position where the OTHER side has a matching
-    // entry.  This redistributes which specific file lines imara
-    // classified as delete/add (the total content set is preserved) and
-    // can let move detection align a `}`, blank line, or separator
-    // comment with its counterpart on the other side.
-    apply_sliders(&mut added, &deleted, new_lines_raw.as_slice(), move_mode);
-    apply_sliders(&mut deleted, &added, old_lines_raw.as_slice(), move_mode);
+    let added: Vec<IndexedLine> = tagged_new
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.tag == Tag::Changed)
+        .map(|(idx, t)| IndexedLine {
+            file_idx: idx,
+            content: t.content,
+        })
+        .collect();
 
     // Content-to-position index over added lines.
     let content_to_added_pos: HashMap<&str, Vec<usize>> = {
