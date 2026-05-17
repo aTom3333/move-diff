@@ -181,7 +181,8 @@ had not been looking for, which was, I suspect, the point.  Nothing
 in that building's design suggested efficiency of any kind.";
     let para_c = "\
 What I remember most clearly is the smell of leather and dust.
-I would close my eyes between paragraphs and just breathe it in.";
+I would close my eyes between paragraphs and just breathe it in,
+letting the heavy air settle over my shoulders like a blanket.";
 
     let old = format!("{para_a}\n\n{para_b}\n\n{para_c}\n");
     let new = format!("{para_c}\n\n{para_a}\n\n{para_b}\n");

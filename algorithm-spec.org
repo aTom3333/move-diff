@@ -432,7 +432,7 @@ or separator comments from forming a move on their own; they may still be
 part of a larger block.
 
 *** Minimum move-size filter
-Ignore candidate blocks shorter than =min_move_lines= (default: 2)
+Ignore candidate blocks shorter than =min_move_lines= (default: 3)
 during candidate enumeration: they are not considered as moves at all.
 
 The rationale is /coincidental content match/, not aesthetic shift
@@ -508,7 +508,7 @@ struct MoveConfig {
     /// Candidates shorter than this are not enumerated at all, so their
     /// lines fall through to additions/deletions like any other
     /// unclaimed delete/add lines (NOT hidden from the output).
-    /// Default: 2.
+    /// Default: 3.
     min_move_lines: usize,
 
     /// Whitespace lenience used by the base line diff. See
@@ -697,7 +697,7 @@ current API shape:
       delete/add set.
 - [X] Output assembly: group adjacent leftover deletion+addition runs into
       a single =LineHunk= with both sides populated (modification grouping).
-- [ ] Minimum move-size filter (=min_move_lines=, default 2).
+- [X] Minimum move-size filter (=min_move_lines=, default 3).
 - [ ] Level 2: =line_diff= emitting =Vec<LineHunk>= for the inside of a
       modified move.
 - [ ] Level 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.

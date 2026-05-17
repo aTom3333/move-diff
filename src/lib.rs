@@ -143,6 +143,12 @@ pub struct MoveConfig {
     /// line are not eligible to form a move on their own.
     pub min_alphanumeric: usize,
 
+    /// Minimum number of lines for a move block to be considered.
+    /// Candidates shorter than this are not enumerated at all, so their
+    /// lines fall through to additions/deletions like any other
+    /// unclaimed delete/add lines.
+    pub min_move_lines: usize,
+
     /// Whitespace lenience used by the base line diff.
     pub base_whitespace: WhitespaceMode,
 
@@ -159,6 +165,7 @@ impl Default for MoveConfig {
     fn default() -> Self {
         Self {
             min_alphanumeric: 3,
+            min_move_lines: 3,
             // CRLF/LF transparent at the base level -- almost always what a
             // reviewer wants.
             base_whitespace: WhitespaceMode::IgnoreLineEndings,
@@ -624,18 +631,6 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
             continue;
         }
 
-        let has_representative = old_range.clone().any(|i| {
-            tagged_old[i]
-                .move_content
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .count()
-                >= config.min_alphanumeric
-        });
-        if !has_representative {
-            continue;
-        }
-
         for i in old_range.clone() {
             tagged_old[i].tag = Tag::Moved;
         }
@@ -779,13 +774,16 @@ struct CandidateBlock {
 }
 
 /// Extend a candidate block forward as long as both sides remain
-/// `Tag::Changed` with matching content. Stops at the first position
-/// where either side is no longer `Tag::Changed` or contents diverge.
+/// `Tag::Changed` with matching content. Returns `None` if the
+/// resulting block is too short to be a move (under
+/// `min_move_lines`) or has no representative line (every line has
+/// fewer alphanumeric characters than `min_alphanumeric`).
 fn compute_candidate_block(
     tagged_old: &[TaggedLine],
     tagged_new: &[TaggedLine],
     old_start: usize,
     new_start: usize,
+    config: &MoveConfig,
 ) -> Option<CandidateBlock> {
     let mut len = 0;
     while old_start + len < tagged_old.len()
@@ -795,6 +793,20 @@ fn compute_candidate_block(
         && tagged_old[old_start + len].move_content == tagged_new[new_start + len].move_content
     {
         len += 1;
+    }
+    if len < config.min_move_lines {
+        return None;
+    }
+    let has_representative = (old_start..old_start + len).any(|i| {
+        tagged_old[i]
+            .move_content
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            >= config.min_alphanumeric
+    });
+    if !has_representative {
+        return None;
     }
     NonZeroUsize::new(len).map(|len| CandidateBlock {
         old_start,
@@ -811,7 +823,7 @@ fn enumerate_candidate_blocks<'a>(
     tagged_old: &[TaggedLine<'a>],
     tagged_new: &[TaggedLine<'a>],
     content_to_new_pos: &HashMap<&'a str, Vec<usize>>,
-    _config: &MoveConfig,
+    config: &MoveConfig,
 ) -> Vec<CandidateBlock> {
     let mut candidates = Vec::new();
     for (i, t_old) in tagged_old.iter().enumerate() {
@@ -828,7 +840,7 @@ fn enumerate_candidate_blocks<'a>(
                 && tagged_new[j - 1].tag == Tag::Changed
                 && tagged_old[i - 1].move_content == tagged_new[j - 1].move_content;
             if !is_interior {
-                if let Some(c) = compute_candidate_block(tagged_old, tagged_new, i, j) {
+                if let Some(c) = compute_candidate_block(tagged_old, tagged_new, i, j, config) {
                     candidates.push(c);
                 }
             }
