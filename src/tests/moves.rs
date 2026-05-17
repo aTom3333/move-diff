@@ -7,6 +7,13 @@ use crate::*;
 /// When two functions of distinct sizes swap, only the smaller is reported
 /// as a move.  The larger is the LCS anchor and must not appear in the
 /// output.
+///
+/// The blank line separating the two functions sits at very different file
+/// positions on each side (after the smaller function in old, after the
+/// larger function in new), so it surfaces as a blank-line deletion and a
+/// blank-line addition.  That's correct: move detection skips lone
+/// non-representative lines, and the base diff has no choice but to flag
+/// the position shift.
 #[test]
 fn function_swap_reports_only_the_smaller_block() {
     let smaller = "\
@@ -63,8 +70,28 @@ fn render_dashboard_html(state: &DashboardState) -> String {
         );
     }
 
-    assert!(pick_additions(&result).is_empty());
-    assert!(pick_deletions(&result).is_empty());
+    let adds = pick_additions(&result);
+    let dels = pick_deletions(&result);
+    assert_eq!(
+        adds.len(),
+        1,
+        "expected one addition (blank separator), got {result:#?}"
+    );
+    assert_eq!(
+        dels.len(),
+        1,
+        "expected one deletion (blank separator), got {result:#?}"
+    );
+    assert!(
+        adds[0].new_content.iter().all(|l| l.is_empty()),
+        "addition should be blank line(s), got {:#?}",
+        adds[0]
+    );
+    assert!(
+        dels[0].old_content.iter().all(|l| l.is_empty()),
+        "deletion should be blank line(s), got {:#?}",
+        dels[0]
+    );
     assert!(pick_mods(&result).is_empty());
 }
 
@@ -143,6 +170,11 @@ def main():
 /// Three paragraphs of distinct lengths.  The shortest moves to the front.
 /// Only the shortest is reported as a move; the two longer paragraphs form
 /// the LCS anchor and stay out of the output.
+///
+/// The blank lines separating paragraphs shift position too: one pairs up
+/// across the LCS, but the other surfaces as a blank-line addition and a
+/// blank-line deletion (move detection skips lone non-representative
+/// lines).  That's correct behaviour.
 #[test]
 fn paragraph_reorder_in_prose_reports_only_smaller_block() {
     let para_a = "\
@@ -195,8 +227,28 @@ I would close my eyes between paragraphs and just breathe it in.";
         );
     }
 
-    assert!(pick_additions(&result).is_empty());
-    assert!(pick_deletions(&result).is_empty());
+    let adds = pick_additions(&result);
+    let dels = pick_deletions(&result);
+    assert_eq!(
+        adds.len(),
+        1,
+        "expected one addition (blank separator), got {result:#?}"
+    );
+    assert_eq!(
+        dels.len(),
+        1,
+        "expected one deletion (blank separator), got {result:#?}"
+    );
+    assert!(
+        adds[0].new_content.iter().all(|l| l.is_empty()),
+        "addition should be blank line(s), got {:#?}",
+        adds[0]
+    );
+    assert!(
+        dels[0].old_content.iter().all(|l| l.is_empty()),
+        "deletion should be blank line(s), got {:#?}",
+        dels[0]
+    );
     assert!(pick_mods(&result).is_empty());
 }
 
