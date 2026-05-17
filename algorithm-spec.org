@@ -305,6 +305,36 @@ slider-vs-pairing dependency, mitigatable but more code. Not pursued
 yet -- the current per-hunk approach handles the cases we have. Worth
 revisiting if a real-world commit exposes a near-duplicate failure.
 
+**Considered alternative: suffix-automaton / generalised LCS for the
+slide-judging metric.** The metric the slider uses,
+=longest_consecutive_match=, is just a longest-common-substring query
+between one subject hunk and a needle/haystack representation of the
+other side. With proper data structures this can be O(|subject_hunk| +
+|other|) per call instead of the brute-force shape we have today,
+which would close the worst-case gap on inputs where many lines share
+content (boilerplate-heavy code, generated files, log diffs).
+
+Implementation sketch:
+- Intern every distinct line content to a =u32= ID.
+- Build a generalised suffix automaton (SAM) over =other='s hunks,
+  with a unique reserved =u32= sentinel between hunks so a substring
+  match cannot cross a hunk boundary.
+- For each hunk on the subject side, query the SAM in O(|hunk|) for
+  the longest match.
+
+No widely-used Rust crate exposes a generic-alphabet SAM (most are
+byte-oriented: =suffix=, =divsufsort=, =bio=, etc.), and re-interpreting
+=u32= IDs as bytes does not work for substring matching (byte-aligned
+queries would match through the middle of a symbol). If we ever build
+this we write the SAM by hand -- roughly 150 lines of Rust with a
+=HashMap<(state, u32), state>= transition table.
+
+Not pursued yet: the precomputed content index in the current
+implementation already gives near-linear expected behaviour for source
+code (most lines are unique, so the candidate list per content is
+short). Revisit if profiling shows the slider phase dominate on
+duplicate-heavy inputs.
+
 Move detection's whitespace mode is always at least as lenient as the
 base diff's: a line that the base diff considers different may be paired
 as a move, but the converse is impossible (imara-diff has already declared

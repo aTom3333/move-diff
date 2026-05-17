@@ -235,21 +235,38 @@ fn find_hunks(subject: &[IndexedLine]) -> Vec<EntryRange> {
     hunks
 }
 
-/// Longest run of consecutive content-equal lines whose file indices are
-/// also consecutive on BOTH sides. This is the metric a slide is judged
-/// by: it directly reflects the longest move candidate that move
-/// detection would find on the hunk slice.
-fn longest_consecutive_match(subject: &[IndexedLine], other: &[IndexedLine]) -> usize {
+/// Longest run of consecutive content-equal lines that, on the `other`
+/// side, also have consecutive file indices. This is the metric a slide
+/// is judged by: it directly reflects the longest move candidate that
+/// move detection would find on this hunk's slice.
+///
+/// **Invariant:** `subject` must be a single hunk -- a slice whose file
+/// indices already increment by 1. Callers pass `&full_subject[start..=end]`
+/// where `(start, end)` came from `find_hunks`. Because of that, the
+/// subject-side file-idx consecutiveness check is implicit and only the
+/// `other` side needs the explicit check (its slice spans multiple
+/// hunks, separated by gaps).
+///
+/// `other_by_content` is a precomputed index from content -> positions in
+/// `other`. It lets us skip every `j` whose content can't match
+/// `subject[i]` -- a huge speedup when most lines are unique (typical for
+/// source code).
+fn longest_consecutive_match(
+    subject: &[IndexedLine],
+    other: &[IndexedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> usize {
     let mut best = 0;
     for i in 0..subject.len() {
-        for j in 0..other.len() {
+        let Some(candidates) = other_by_content.get(subject[i].content) else {
+            continue;
+        };
+        for &j in candidates {
             let mut k = 0;
             while i + k < subject.len()
                 && j + k < other.len()
                 && subject[i + k].content == other[j + k].content
-                && (k == 0
-                    || (subject[i + k].file_idx == subject[i + k - 1].file_idx + 1
-                        && other[j + k].file_idx == other[j + k - 1].file_idx + 1))
+                && (k == 0 || other[j + k].file_idx == other[j + k - 1].file_idx + 1)
             {
                 k += 1;
             }
@@ -306,28 +323,47 @@ fn try_slide<'a>(
     Some(trial)
 }
 
-/// Try every hunk and every direction; apply the first slide that
-/// strictly improves the per-hunk consecutive-match metric against
-/// `other`. Returns `true` if any slide was applied.
-fn try_apply_one_slide<'a>(
+/// Visit every hunk and apply its best beneficial slide (if any).
+/// Returns `true` if any slide was applied across the pass.
+///
+/// Safety of mid-iteration mutation: a slide is a `Vec::remove` + a
+/// `Vec::insert` whose positions are BOTH inside the hunk's
+/// `[start, end]` vec range. Net length change is zero, and any vec
+/// position strictly outside that range still refers to the same entry
+/// it did before. So hunks discovered earlier by `find_hunks` keep
+/// their `(start, end)` indices pointing at the right entries even
+/// after we mutate `subject` for an earlier hunk.
+///
+/// Two hunks may merge in the file-index sense after a slide (if A's
+/// new last_fi becomes contiguous with B's first_fi). The current pass
+/// keeps treating them as separate; the merge surfaces on the next
+/// outer pass when `find_hunks` is called fresh. That's a missed
+/// opportunity within the current pass, not a correctness bug.
+fn try_apply_slides_pass<'a>(
     subject: &mut Vec<IndexedLine<'a>>,
     other: &[IndexedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) -> bool {
+    let mut any_applied = false;
     for hunk in find_hunks(subject) {
-        let baseline = longest_consecutive_match(&subject[hunk.start..=hunk.end], other);
+        let baseline =
+            longest_consecutive_match(&subject[hunk.start..=hunk.end], other, other_by_content);
         for direction in [SlideDir::Down, SlideDir::Up] {
             let Some(trial) = try_slide(subject, hunk, direction, source_lines, mode) else {
                 continue;
             };
-            if longest_consecutive_match(&trial[hunk.start..=hunk.end], other) > baseline {
+            if longest_consecutive_match(&trial[hunk.start..=hunk.end], other, other_by_content)
+                > baseline
+            {
                 *subject = trial;
-                return true;
+                any_applied = true;
+                break; // move on to the next hunk after applying this one
             }
         }
     }
-    false
+    any_applied
 }
 
 /// Slider redistribution: shift hunk boundaries to improve per-hunk
@@ -345,11 +381,23 @@ fn apply_sliders<'a>(
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) {
-    // Apply slides one at a time until none improves any hunk. The cap
-    // covers pathological inputs; in practice the loop exits after a
-    // small number of iterations.
-    for _ in 0..subject.len() {
-        if !try_apply_one_slide(subject, other, source_lines, mode) {
+    // Build the content index of `other` once; reused for every
+    // slide-attempt's metric check.
+    let mut other_by_content: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, entry) in other.iter().enumerate() {
+        other_by_content.entry(entry.content).or_default().push(idx);
+    }
+
+    // Each pass visits every hunk and applies its best slide if any
+    // strictly improves. The cap bounds the number of TIMES we revisit
+    // hunks (because a slide on one hunk could open a new opportunity
+    // for another), not the total slide count -- a file with 100 moved
+    // hunks gets all 100 slides applied in the first pass. In practice
+    // the loop exits after 1-2 passes; the cap is here purely to bound
+    // the worst case on adversarial inputs.
+    const MAX_SLIDER_PASSES: usize = 8;
+    for _ in 0..MAX_SLIDER_PASSES {
+        if !try_apply_slides_pass(subject, other, &other_by_content, source_lines, mode) {
             break;
         }
     }
