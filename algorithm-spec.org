@@ -56,12 +56,13 @@ byte-identical content remain intentionally invisible.
 
 ** In scope
 - Two-input diff: =old: &str=, =new: &str=.
-- Detection of /unmodified/ moved blocks (MVP, currently implemented).
-  "Unmodified" refers to the /content/ of the moved block being identical
-  between old and new (modulo whitespace normalisation), not to the
-  relocation status of arbitrary identical content -- see [[* Design intent]].
-- Detection of /modified/ moved blocks: contiguous regions that moved
-  /and/ were edited in transit, paired up by a similarity score.
+- Detection of moved blocks, including those whose lines have been
+  slightly edited during the move. Pairing is by per-line similarity
+  ≥ a configurable threshold; the strict-equality case is just the
+  threshold-1.0 limit. "Identical move content" refers to the
+  /content/ being identical between old and new (modulo whitespace
+  normalisation), not to the relocation status of arbitrary identical
+  content -- see [[* Design intent]].
 - A three-level diff hierarchy (see [[* Diff levels]]):
   1. line-wise + move detection,
   2. line-wise inside a moved block,
@@ -383,46 +384,47 @@ enumerator over integer-encoded lines (with hunk-boundary sentinels) reaches
 O(N log N).  Not required for the MVP.
 
 *** Pairing
-This is where the modified-move milestone diverges from the MVP.
+Lines pair by /similarity/, not strict equality. A pair `(old[i],
+new[j])` is eligible if =similarity(old[i], new[j]) >= min_similarity=
+(both also being =Tag::Changed=).
 
-**** MVP (currently implemented): exact matching
-Candidate enumeration already produced only candidates with identical normalised content,
-so pairing is implicit.
+The current similarity function is token Jaccard: tokenise each line
+into maximal runs of alphanumeric characters, return =|a ∩ b| / |a ∪
+b|=. Identical lines short-circuit to 1.0; lines whose token-count
+ratio cannot reach =min_similarity= short-circuit to 0.0 (a cheap
+upper-bound prune that lets the brute force iterate many random pairs
+without the full set-comparison cost). Default =min_similarity= = 0.5.
 
-**** Future: similarity-based pairing
-For modified moves, the pairing problem is:
-- Some deleted lines do not have an /exact/ match in the added list but have
-  one or more /similar/ ones.
-- Group consecutive (line-i, line-j) similar pairs that are file-consecutive
-  on both sides into candidate blocks of modified moves.
+Other similarity functions worth considering later:
 
-The similarity function is abstracted behind a trait so multiple
-implementations can be tried and compared empirically (quality vs. cost):
+- Normalised Levenshtein or character-LCS ratio (more accurate;
+  preserves token order, which Jaccard does not; quadratic in line
+  length).
+- Trigram cosine similarity (between Jaccard and Levenshtein on the
+  cost/quality axis).
 
-#+BEGIN_SRC rust
-trait LineSimilarity {
-    /// Returns a similarity in [0.0, 1.0].  1.0 = identical, 0.0 = unrelated.
-    fn similarity(&self, a: &str, b: &str) -> f32;
-}
-#+END_SRC
+Candidates are enumerated by /brute force/: every =(old_i, new_j)=
+pair where both sides are =Tag::Changed= is scored; pairs above
+threshold start a candidate. Only genuine block starts are kept --
+the immediate predecessor pair must NOT also be above threshold,
+otherwise the candidate would just be a shorter suffix of one already
+emitted. Extending forward walks while consecutive pairs continue to
+score above threshold; the block's =similarity_sum= accumulates each
+step's score.
 
-Candidate implementations:
-- Normalised Levenshtein or LCS ratio over characters (most accurate, costly).
-- Token Jaccard / token-set overlap (cheap, robust for code).
-- Trigram cosine similarity.
-
-The similarity threshold is configurable (default TBD; git uses 50% for
-=-C=).  Pairs below threshold are not eligible.
-
-The exact grouping algorithm is left for the implementation phase; it must
-respect the same "contiguity on both sides" invariant as the MVP and produce
-maximal blocks.
+Brute force is O(M·N·L) where M and N are =Tag::Changed= counts and L
+the per-pair similarity cost (here roughly tokens-per-line). For the
+diff sizes we currently target this is fine; a shingle-based inverted
+index would scale better and is the planned future replacement when
+running over whole commits or commit ranges.
 
 *** Greedy candidate selection
-Sort candidate blocks by length (longest first).  Walk the list and accept
-each block whose lines have not already been claimed by a previously-accepted
-block; mark its lines as used.  Greedy by size is a deliberate choice: it
-matches =git diff --color-moved= behaviour and keeps the algorithm fast.
+Sort candidate blocks by length (longest first), with =similarity_sum=
+as tiebreaker (among equal-length blocks, the one closer to identical
+wins).  Walk the list and accept each block whose lines have not
+already been claimed by a previously-accepted block; mark its lines as
+=Tag::Moved=.  Greedy by size is a deliberate choice: it matches =git
+diff --color-moved= behaviour and keeps the algorithm fast.
 
 *** Representative-line filter
 Discard candidate blocks that contain /no representative line/.  A line is
@@ -520,14 +522,10 @@ struct MoveConfig {
     /// coerced back up.
     move_whitespace: WhitespaceMode,
 
-    /// Similarity threshold for modified-move pairing, in [0.0, 1.0].
-    /// Pairs below this are not eligible.  Default: TBD (likely 0.5).
-    /// Unused until similarity-based pairing lands.
-    similarity_threshold: f32,
-
-    /// Pluggable similarity function.  Unused until similarity-based
-    /// pairing lands; default is a cheap token-overlap implementation.
-    similarity: Box<dyn LineSimilarity>,
+    /// Per-line similarity threshold for candidate pairing, in
+    /// [0.0, 1.0].  1.0 = strict equality; lower values allow
+    /// slightly-edited lines to still pair.  Default: 0.5.
+    min_similarity: f32,
 }
 #+END_SRC
 
@@ -701,7 +699,10 @@ current API shape:
 - [ ] Level 2: =line_diff= emitting =Vec<LineHunk>= for the inside of a
       modified move.
 - [ ] Level 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.
-- [ ] Similarity trait + at least one implementation.
-- [ ] Similarity-based pairing for modified moves.
+- [X] Token-Jaccard similarity function (hardcoded for now; pluggable
+      trait planned for when more functions are worth comparing).
+- [X] Similarity-based pairing for modified moves at level 1
+      (candidates pair via per-line similarity ≥ =min_similarity=,
+      brute force enumeration).
 - [ ] Lock down output ordering.
 - [ ] Forward-compatible entry point for cross-file diffs.

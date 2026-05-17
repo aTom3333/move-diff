@@ -149,6 +149,12 @@ pub struct MoveConfig {
     /// unclaimed delete/add lines.
     pub min_move_lines: usize,
 
+    /// Minimum per-line similarity, in [0.0, 1.0], for a pair of lines
+    /// to be considered part of the same modified-move candidate. 1.0
+    /// means strict equality; lower values allow lines that have been
+    /// slightly edited during the move to still pair.
+    pub min_similarity: f32,
+
     /// Whitespace lenience used by the base line diff.
     pub base_whitespace: WhitespaceMode,
 
@@ -166,6 +172,7 @@ impl Default for MoveConfig {
         Self {
             min_alphanumeric: 3,
             min_move_lines: 3,
+            min_similarity: 0.5,
             // CRLF/LF transparent at the base level -- almost always what a
             // reviewer wants.
             base_whitespace: WhitespaceMode::IgnoreLineEndings,
@@ -182,6 +189,58 @@ impl MoveConfig {
     pub fn effective_move_whitespace(&self) -> WhitespaceMode {
         self.move_whitespace.max(self.base_whitespace)
     }
+}
+
+/// Token set for one line: a maximal run of alphanumeric characters
+/// is one token; punctuation and whitespace are separators only.
+type TokenSet<'a> = std::collections::HashSet<&'a str>;
+
+fn tokenize_line(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+}
+
+/// Token-Jaccard similarity between two lines, given their
+/// pre-computed token sets, in [0.0, 1.0]. Identical-content fast
+/// path returns 1.0 without consulting the sets. Length pre-filter:
+/// if `min(|a|, |b|) / max(|a|, |b|) < min_similarity` the result
+/// cannot reach the threshold, so we short-circuit to 0.0.
+fn line_similarity(
+    a_content: &str,
+    b_content: &str,
+    a_tokens: &TokenSet,
+    b_tokens: &TokenSet,
+    min_similarity: f32,
+) -> f32 {
+    if a_content == b_content {
+        return 1.0;
+    }
+    let (lo, hi) = if a_tokens.len() <= b_tokens.len() {
+        (a_tokens.len(), b_tokens.len())
+    } else {
+        (b_tokens.len(), a_tokens.len())
+    };
+    if (hi as f32) * min_similarity > lo as f32 {
+        return 0.0;
+    }
+    let union = a_tokens.union(b_tokens).count();
+    if union == 0 {
+        return 0.0;
+    }
+    let intersection = a_tokens.intersection(b_tokens).count();
+    intersection as f32 / union as f32
+}
+
+/// One [`TokenSet`] per source line, indexed by file position.
+/// `None` at positions where the line is not [`Tag::Changed`] (no
+/// need to tokenize lines that can't participate in a candidate).
+type TokenIndex<'a> = Vec<Option<TokenSet<'a>>>;
+
+fn precompute_tokens<'a>(tagged: &[TaggedLine<'a>]) -> TokenIndex<'a> {
+    tagged
+        .iter()
+        .map(|t| (t.tag == Tag::Changed).then(|| tokenize_line(t.move_content).collect()))
+        .collect()
 }
 
 /// Apply a [`WhitespaceMode`] to a line yielded by `str::lines`. The
@@ -604,15 +663,20 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     apply_sliders(&mut tagged_new, &tagged_old);
     apply_sliders(&mut tagged_old, &tagged_new);
 
-    // Move detection works directly on the slid dense arrays. Build a
-    // content index of `tagged_new`'s `Tag::Changed` entries so each
-    // `tagged_old` position scans only candidate matches on the new
-    // side.
-    let content_to_new_pos = build_content_index(&tagged_new);
-
-    let mut block_candidates =
-        enumerate_candidate_blocks(&tagged_old, &tagged_new, &content_to_new_pos, config);
-    block_candidates.sort_by(|lhs, rhs| rhs.len.cmp(&lhs.len));
+    // Move detection works directly on the slid dense arrays.
+    // Brute-force enumeration: every `Tag::Changed` pair is scored
+    // by `line_similarity`; pairs above `min_similarity` start a
+    // candidate. Sort longest first, with the per-block similarity
+    // sum as tiebreaker (among equal-length blocks, the one closer
+    // to identical wins).
+    let mut block_candidates = enumerate_candidate_blocks(&tagged_old, &tagged_new, config);
+    block_candidates.sort_by(|lhs, rhs| {
+        rhs.len.cmp(&lhs.len).then_with(|| {
+            rhs.similarity_sum
+                .partial_cmp(&lhs.similarity_sum)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
 
     let mut results: Vec<DiffEntry> = Vec::new();
 
@@ -771,27 +835,75 @@ struct CandidateBlock {
     old_start: usize,
     new_start: usize,
     len: NonZeroUsize,
+    /// Sum of per-line similarities across the block. Used as a
+    /// secondary sort key after length so a longer block always wins,
+    /// but among equal-length blocks the closer-to-identical one is
+    /// preferred.
+    similarity_sum: f32,
+}
+
+/// Similarity at file positions `(i, j)`, using the pre-computed
+/// token sets. Returns 0.0 if either position is not [`Tag::Changed`]
+/// (the token entry is `None`).
+fn similarity_at(
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    tokens_old: &TokenIndex,
+    tokens_new: &TokenIndex,
+    i: usize,
+    j: usize,
+    min_similarity: f32,
+) -> f32 {
+    let (Some(toks_i), Some(toks_j)) = (tokens_old[i].as_ref(), tokens_new[j].as_ref()) else {
+        return 0.0;
+    };
+    line_similarity(
+        tagged_old[i].move_content,
+        tagged_new[j].move_content,
+        toks_i,
+        toks_j,
+        min_similarity,
+    )
 }
 
 /// Extend a candidate block forward as long as both sides remain
-/// `Tag::Changed` with matching content. Returns `None` if the
-/// resulting block is too short to be a move (under
-/// `min_move_lines`) or has no representative line (every line has
-/// fewer alphanumeric characters than `min_alphanumeric`).
+/// `Tag::Changed` and each pair scores at least `config.min_similarity`.
+/// Returns `None` if the resulting block is too short to be a move
+/// (under `min_move_lines`) or has no representative line (every line
+/// has fewer alphanumeric characters than `min_alphanumeric`).
 fn compute_candidate_block(
     tagged_old: &[TaggedLine],
     tagged_new: &[TaggedLine],
+    tokens_old: &TokenIndex,
+    tokens_new: &TokenIndex,
     old_start: usize,
     new_start: usize,
     config: &MoveConfig,
 ) -> Option<CandidateBlock> {
     let mut len = 0;
-    while old_start + len < tagged_old.len()
-        && new_start + len < tagged_new.len()
-        && tagged_old[old_start + len].tag == Tag::Changed
-        && tagged_new[new_start + len].tag == Tag::Changed
-        && tagged_old[old_start + len].move_content == tagged_new[new_start + len].move_content
-    {
+    let mut similarity_sum: f32 = 0.0;
+    loop {
+        let i = old_start + len;
+        let j = new_start + len;
+        if i >= tagged_old.len() || j >= tagged_new.len() {
+            break;
+        }
+        if tagged_old[i].tag != Tag::Changed || tagged_new[j].tag != Tag::Changed {
+            break;
+        }
+        let sim = similarity_at(
+            tagged_old,
+            tagged_new,
+            tokens_old,
+            tokens_new,
+            i,
+            j,
+            config.min_similarity,
+        );
+        if sim < config.min_similarity {
+            break;
+        }
+        similarity_sum += sim;
         len += 1;
     }
     if len < config.min_move_lines {
@@ -812,37 +924,70 @@ fn compute_candidate_block(
         old_start,
         new_start,
         len,
+        similarity_sum,
     })
 }
 
-/// Build the list of candidate move blocks. Only genuine block starts
-/// are emitted: positions whose immediate predecessor on both sides
-/// also matched are skipped, since they would just produce shorter
-/// suffixes of a candidate already found.
+/// Build the list of candidate move blocks by checking every
+/// `Tag::Changed` pair on each side. Only genuine block starts are
+/// emitted: pairs whose immediate predecessor on both sides also
+/// scores at least `min_similarity` are skipped, since they would
+/// produce shorter suffixes of a candidate already found.
 fn enumerate_candidate_blocks<'a>(
     tagged_old: &[TaggedLine<'a>],
     tagged_new: &[TaggedLine<'a>],
-    content_to_new_pos: &HashMap<&'a str, Vec<usize>>,
     config: &MoveConfig,
 ) -> Vec<CandidateBlock> {
+    let tokens_old = precompute_tokens(tagged_old);
+    let tokens_new = precompute_tokens(tagged_new);
+
     let mut candidates = Vec::new();
-    for (i, t_old) in tagged_old.iter().enumerate() {
-        if t_old.tag != Tag::Changed {
+    for i in 0..tagged_old.len() {
+        if tagged_old[i].tag != Tag::Changed {
             continue;
         }
-        let Some(matching) = content_to_new_pos.get(t_old.move_content) else {
-            continue;
-        };
-        for &j in matching {
+        for j in 0..tagged_new.len() {
+            if tagged_new[j].tag != Tag::Changed {
+                continue;
+            }
+            let sim = similarity_at(
+                tagged_old,
+                tagged_new,
+                &tokens_old,
+                &tokens_new,
+                i,
+                j,
+                config.min_similarity,
+            );
+            if sim < config.min_similarity {
+                continue;
+            }
             let is_interior = i > 0
                 && j > 0
                 && tagged_old[i - 1].tag == Tag::Changed
                 && tagged_new[j - 1].tag == Tag::Changed
-                && tagged_old[i - 1].move_content == tagged_new[j - 1].move_content;
-            if !is_interior {
-                if let Some(c) = compute_candidate_block(tagged_old, tagged_new, i, j, config) {
-                    candidates.push(c);
-                }
+                && similarity_at(
+                    tagged_old,
+                    tagged_new,
+                    &tokens_old,
+                    &tokens_new,
+                    i - 1,
+                    j - 1,
+                    config.min_similarity,
+                ) >= config.min_similarity;
+            if is_interior {
+                continue;
+            }
+            if let Some(c) = compute_candidate_block(
+                tagged_old,
+                tagged_new,
+                &tokens_old,
+                &tokens_new,
+                i,
+                j,
+                config,
+            ) {
+                candidates.push(c);
             }
         }
     }
