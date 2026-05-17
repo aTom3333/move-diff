@@ -240,7 +240,7 @@ also means consumers that never need per-line highlights pay nothing.
 
 The algorithm proceeds in five phases.
 
-*** Phase A: raw line diff
+*** Base line diff
 Run a conventional line-level diff (Histogram, via =imara-diff=) on the
 /raw/ lines of =old= and =new=.  This phase identifies which lines are
 unchanged, which are candidates for deletion, and which are candidates for
@@ -252,21 +252,67 @@ its content is part of the longest common subsequence, even if its position
 changed -- is not a move candidate.  This is intentional; see
 [[* Design intent]].
 
-*** Phase B: normalisation
+*** Move-detection normalisation
 Build flat vectors of /deleted/ and /added/ lines, each tagged with their
 original file line number. Each line is normalised before being compared
 using the configured /move-detection/ [[* Whitespace handling][whitespace mode]] (see Configuration). The
 normalised form is used only for matching; the raw line is preserved for
 the final output.
 
+*** Slider redistribution
+Where imara left a slidable boundary, redistribute /which specific file
+lines/ are classified as deleted or added. The total content set of each
+side is preserved -- a slide is a content-neutral re-classification --
+but the file positions can change in ways that let move detection align
+a `}`, blank line, or separator comment with its counterpart on the
+other side.
+
+A hunk in the deleted (or added) vec is a /slider/ when:
+- /Slide-up slider/: the LAST line of the hunk equals the line just
+  ABOVE the hunk in the source file. The hunk can shift upward by one.
+- /Slide-down slider/: the FIRST line of the hunk equals the line just
+  BELOW the hunk in the source file. The hunk can shift downward by one.
+
+A slide is applied only when it /strictly improves/ the longest
+contiguous content-equal-and-file-consecutive run between the hunk's
+own slice and the other side. This guard does two things at once:
+
+- /Prevents oscillation/: a hunk can usually slide in both directions
+  (e.g. the `}` of a closing brace can pair with a `}` above or below),
+  and without the improvement check the algorithm would loop applying
+  one slide and reversing it on the next pass.
+
+- /Keeps the metric per-hunk/: comparing the longest match for /this/
+  hunk's slice means a small hunk can be slid even when a much larger
+  move elsewhere in the file already exists. A global "longest match
+  in the whole file" metric would starve smaller hunks because their
+  per-hunk improvement could not beat the global maximum.
+
+Sliders cannot grab lines that imara classified as kept (LCS). The set
+of file lines in delete/add changes only by trading boundary lines with
+their identical-content neighbours.
+
+**Considered alternative: post-pairing sliders.** Instead of sliding
+each hunk against the union of the other side's content, first pair
+each delete-hunk with its best-matching add-hunk (by content overlap),
+then slide /within/ each pair against its specific counterpart. This
+removes a small edge case where a hunk slides toward content that
+belongs to a different pairing (near-duplicate hunks competing), and
+makes multi-line slides a single closed-form computation per pair
+(find the cyclic shift that maximises the longest contiguous match).
+Tradeoff: adds a pairing step (O(D·A·N·M)) plus a chicken-and-egg with
+slider-vs-pairing dependency, mitigatable but more code. Not pursued
+yet -- the current per-hunk approach handles the cases we have. Worth
+revisiting if a real-world commit exposes a near-duplicate failure.
+
 Move detection's whitespace mode is always at least as lenient as the
 base diff's: a line that the base diff considers different may be paired
 as a move, but the converse is impossible (imara-diff has already declared
-lines that survive Phase A's stricter-or-equal comparison as equal, and
+lines that survive the base diff's stricter-or-equal comparison as equal, and
 they are therefore not in the delete/add pool that move detection works
 over).
 
-*** Phase C: candidate block enumeration
+*** Candidate block enumeration
 For every position in the deleted list whose normalised content also appears
 in the added list, generate a candidate move block by extending forward as
 long as:
@@ -283,11 +329,11 @@ all changed lines collide on the same content.  A suffix-array-based
 enumerator over integer-encoded lines (with hunk-boundary sentinels) reaches
 O(N log N).  Not required for the MVP.
 
-*** Phase D: pairing
+*** Pairing
 This is where the modified-move milestone diverges from the MVP.
 
 **** MVP (currently implemented): exact matching
-Phase C already produced only candidates with identical normalised content,
+Candidate enumeration already produced only candidates with identical normalised content,
 so pairing is implicit.
 
 **** Future: similarity-based pairing
@@ -319,20 +365,20 @@ The exact grouping algorithm is left for the implementation phase; it must
 respect the same "contiguity on both sides" invariant as the MVP and produce
 maximal blocks.
 
-*** Phase E: selection
+*** Greedy candidate selection
 Sort candidate blocks by length (longest first).  Walk the list and accept
 each block whose lines have not already been claimed by a previously-accepted
 block; mark its lines as used.  Greedy by size is a deliberate choice: it
 matches =git diff --color-moved= behaviour and keeps the algorithm fast.
 
-*** Phase F: representative-line filter
+*** Representative-line filter
 Discard candidate blocks that contain /no representative line/.  A line is
 representative if its normalised form has at least =min_alphanumeric=
 alphanumeric characters (default: 3).  This prevents lone =}=, blank lines,
 or separator comments from forming a move on their own; they may still be
 part of a larger block.
 
-*** Phase G: minimum-size filter
+*** Minimum move-size filter
 Discard candidate blocks shorter than =min_move_lines= (default: 2).
 Single-line "moves" of identical content -- a function call shifted by a
 couple of lines inside its enclosing function, for example -- are noise
@@ -342,7 +388,7 @@ treated as unchanged, not flagged.
 
 The filtered-out blocks' lines are /still marked as used/, so they do not
 fall through to additions and deletions either.  They simply do not appear
-in the output, exactly as if they had been LCS-anchored by Phase A.
+in the output, exactly as if they had been LCS-anchored by the base diff.
 
 *** Output assembly
 Lines still unclaimed after selection are emitted as =LineHunk= entries:
@@ -382,14 +428,16 @@ struct MoveConfig {
     min_alphanumeric: usize,
 
     /// Minimum number of lines for a move block to be reported.  Smaller
-    /// candidates are discarded by Phase G (their lines are marked used
-    /// and do not fall through to additions/deletions).  Default: 2.
+    /// candidates are discarded by the minimum move-size filter (their
+    /// lines are marked used and do not fall through to additions or
+    /// deletions).  Default: 2.
     min_move_lines: usize,
 
-    /// Whitespace lenience used by Phase A. See [[* Whitespace handling]].
+    /// Whitespace lenience used by the base line diff. See
+    /// [[* Whitespace handling]].
     base_whitespace: WhitespaceMode,
 
-    /// Whitespace lenience used by Phase B and later. Must be at least
+    /// Whitespace lenience used by move detection. Must be at least
     /// as lenient as `base_whitespace`; if set stricter, it is silently
     /// coerced back up.
     move_whitespace: WhitespaceMode,
@@ -408,7 +456,7 @@ struct MoveConfig {
 ** Whitespace handling
 
 Whitespace handling is configurable at two points -- the base line diff
-(Phase A) and move detection (Phase B and later) -- on a three-level
+(base line diff) and move detection -- on a three-level
 strictness scale, ordered by lenience:
 
 | Mode                          | What it ignores                              |
@@ -562,17 +610,24 @@ current API shape:
 - [X] =LineHunk::old_highlights_for_line= / =new_highlights_for_line= helpers
       (implemented; unused until level-3 word-diff lands).
 - [X] Fix fall-through grouping bug (chunk_by collapsed non-adjacent lines).
-- [X] Phase A / B: configurable whitespace lenience (=WhitespaceMode= with
+- [X] Configurable whitespace lenience across base diff and move detection
+      (=WhitespaceMode= with
       Exact / IgnoreLineEndings / IgnoreSurrounding, two-stage with coercion).
-- [ ] Phase E: boundary extension of accepted move blocks (absorb adjacent
-      matching lines so trailing =}= and blanks travel with the move).
+- [X] Slider redistribution. Hunks at slidable boundaries
+      shift if doing so improves the longest aligned content run with
+      the other side. Closes the in-hunk boundary cases (closing =}=
+      etc.) without grabbing LCS-anchored lines from outside imara's
+      delete/add set.
+- [ ] Orphan-noise filter on fall-through: blank/non-representative
+      adds/dels that have a matching counterpart elsewhere are noise and
+      should be suppressed (separate concern from sliders).
 - [ ] Output assembly: group adjacent leftover deletion+addition runs into
       a single =LineHunk= with both sides populated (modification grouping).
-- [ ] Phase G: minimum-move-size filter (=min_move_lines=, default 2).
+- [ ] Minimum move-size filter (=min_move_lines=, default 2).
 - [ ] Level 2: =line_diff= emitting =Vec<LineHunk>= for the inside of a
       modified move.
 - [ ] Level 3: =word_diff= with a default tokeniser, emitting =Vec<WordHunk>=.
 - [ ] Similarity trait + at least one implementation.
-- [ ] Phase D similarity-based pairing for modified moves.
+- [ ] Similarity-based pairing for modified moves.
 - [ ] Lock down output ordering.
 - [ ] Forward-compatible entry point for cross-file diffs.

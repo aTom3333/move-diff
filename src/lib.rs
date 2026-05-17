@@ -145,10 +145,10 @@ pub struct MoveConfig {
     /// line are not eligible to form a move on their own.
     pub min_alphanumeric: usize,
 
-    /// Whitespace lenience used by the base line diff (Phase A).
+    /// Whitespace lenience used by the base line diff.
     pub base_whitespace: WhitespaceMode,
 
-    /// Whitespace lenience used by move detection (Phase B and later).
+    /// Whitespace lenience used by move detection.
     /// Must be at least as lenient as `base_whitespace`; if it is set
     /// stricter, [`Self::effective_move_whitespace`] silently coerces it
     /// back up to `base_whitespace`. Going stricter than the base diff
@@ -188,6 +188,130 @@ fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
         // against a lone trailing `\r` (or other oddball line ending).
         WhitespaceMode::IgnoreLineEndings => line.trim_end_matches('\r'),
         WhitespaceMode::IgnoreSurrounding => line.trim(),
+    }
+}
+
+/// Which side of the diff a delete/add vec lives on.
+#[derive(Clone, Copy)]
+enum Side {
+    Deleted,
+    Added,
+}
+
+/// Slider redistribution. See the call site for the conceptual overview;
+/// this function operates on one side (deleted or added) and tries to slide
+/// any slidable hunk in `subject` toward the other side's matching content.
+///
+/// A slide is applied when:
+/// - The hunk is a slide-up slider (last line of hunk equals the line
+///   just above it in the source file) or a slide-down slider (first
+///   line equals the line just below).
+/// - The line that the slide brings INTO the vec (at the new boundary)
+///   has matching content somewhere in `other`. This is a coarse check
+///   that the slide plausibly helps align with a move on the other side;
+///   sliders that don't satisfy it are skipped so we don't apply them
+///   pointlessly.
+/// Longest run of consecutive content-equal lines that also have
+/// consecutive file indices on BOTH sides. This is the metric we want a
+/// slider to improve: it directly reflects the longest move candidate
+/// move detection would find.
+fn longest_consecutive_match(subject: &[(usize, &str)], other: &[(usize, &str)]) -> usize {
+    let mut best = 0;
+    for i in 0..subject.len() {
+        for j in 0..other.len() {
+            let mut k = 0;
+            while i + k < subject.len()
+                && j + k < other.len()
+                && subject[i + k].1 == other[j + k].1
+                && (k == 0
+                    || (subject[i + k].0 == subject[i + k - 1].0 + 1
+                        && other[j + k].0 == other[j + k - 1].0 + 1))
+            {
+                k += 1;
+            }
+            if k > best {
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+fn apply_sliders<'a>(
+    subject: &mut Vec<(usize, &'a str)>,
+    other: &[(usize, &str)],
+    source_lines: &'a [&'a str],
+    mode: WhitespaceMode,
+    _side: Side,
+) {
+    // Iterate until no beneficial slide applies. Each slide can open new
+    // ones; the cap on `subject.len()` covers pathological cases.
+    //
+    // The "improves" check is PER HUNK: we compare the longest aligned
+    // run between THIS hunk's slice and `other`, before vs after the
+    // slide. A global metric would starve smaller hunks -- a slide that
+    // improves a 4-line move from 3 to 4 would be rejected if some other
+    // hunk in the file already has a 10-line match, even though the
+    // smaller move is wholly unrelated to it.
+    for _ in 0..subject.len() {
+        let mut hunks: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < subject.len() {
+            let mut j = i;
+            while j + 1 < subject.len() && subject[j].0 + 1 == subject[j + 1].0 {
+                j += 1;
+            }
+            hunks.push((i, j));
+            i = j + 1;
+        }
+
+        let mut applied = false;
+
+        for (start, end) in hunks {
+            let first_fi = subject[start].0;
+            let last_fi = subject[end].0;
+            let baseline = longest_consecutive_match(&subject[start..=end], other);
+
+            // Slide-down slider: hunk's first line matches the line just
+            // below it, so we can shift the hunk down by one.
+            if last_fi + 1 < source_lines.len() {
+                let target_fi = last_fi + 1;
+                let first_content = normalise_line(source_lines[first_fi], mode);
+                let target_content = normalise_line(source_lines[target_fi], mode);
+                if first_content == target_content {
+                    let mut trial = subject.clone();
+                    trial.remove(start);
+                    trial.insert(end, (target_fi, target_content));
+                    if longest_consecutive_match(&trial[start..=end], other) > baseline {
+                        *subject = trial;
+                        applied = true;
+                        break;
+                    }
+                }
+            }
+
+            // Slide-up slider: hunk's last line matches the line just
+            // above it, so we can shift the hunk up by one.
+            if first_fi > 0 {
+                let target_fi = first_fi - 1;
+                let last_content = normalise_line(source_lines[last_fi], mode);
+                let target_content = normalise_line(source_lines[target_fi], mode);
+                if last_content == target_content {
+                    let mut trial = subject.clone();
+                    trial.remove(end);
+                    trial.insert(start, (target_fi, target_content));
+                    if longest_consecutive_match(&trial[start..=end], other) > baseline {
+                        *subject = trial;
+                        applied = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !applied {
+            break;
+        }
     }
 }
 
@@ -269,7 +393,7 @@ pub fn diff_with_moves(old: &str, new: &str) -> Vec<DiffEntry> {
 pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<DiffEntry> {
     use imara_diff::{Algorithm, Diff, InternedInput};
 
-    // Phase A: raw line diff. Lines are interned under the configured
+    // Base line diff. Lines are interned under the configured
     // `base_whitespace` mode so CRLF/LF or indentation differences only
     // surface as a diff when the user actually wants them to.
     let input = InternedInput::new(
@@ -281,9 +405,9 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     let old_lines_raw: Vec<&str> = old.lines().collect();
     let new_lines_raw: Vec<&str> = new.lines().collect();
 
-    // Phase B: flat vectors of deleted / added lines tagged with line index
-    // and normalised content. Move detection normalises at least as
-    // leniently as the base diff.
+    // Move-detection normalisation: flat vectors of deleted / added lines
+    // tagged with line index and normalised content. Move detection
+    // normalises at least as leniently as the base diff.
     let move_mode = config.effective_move_whitespace();
 
     let deleted: Vec<(usize, &str)> = old_lines_raw
@@ -293,12 +417,38 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
         .collect();
 
-    let added: Vec<(usize, &str)> = new_lines_raw
+    let mut added: Vec<(usize, &str)> = new_lines_raw
         .iter()
         .enumerate()
         .filter(|(idx, _)| diff.is_added(*idx as u32))
         .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
         .collect();
+
+    let mut deleted = deleted;
+
+    // Slider redistribution. Where imara left a slidable
+    // boundary -- the first line of a hunk shares content with the line
+    // just below the hunk, or the last line shares content with the line
+    // just above -- shift the hunk by one if that brings its boundary
+    // content to a file position where the OTHER side has a matching
+    // entry.  This redistributes which specific file lines imara
+    // classified as delete/add (the total content set is preserved) and
+    // can let move detection align a `}`, blank line, or separator
+    // comment with its counterpart on the other side.
+    apply_sliders(
+        &mut added,
+        &deleted,
+        new_lines_raw.as_slice(),
+        move_mode,
+        Side::Added,
+    );
+    apply_sliders(
+        &mut deleted,
+        &added,
+        old_lines_raw.as_slice(),
+        move_mode,
+        Side::Deleted,
+    );
 
     // Content-to-position index over added lines.
     let content_to_added_pos: HashMap<&str, Vec<usize>> = {

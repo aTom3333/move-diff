@@ -364,9 +364,9 @@ fn marker_anchor_walk_tree(root: &TreeNode, visitor: &mut dyn TreeVisitor) {
     visitor.leave_node(root);
 }";
 
-    // Old: smaller at lines 1..=4, blank at 5, larger at lines 6..=17.
+    // Old: smaller at lines 1..=4, blank at 5, larger at lines 6..=16.
     let old = format!("{smaller}\n\n{larger}\n");
-    // New: larger at lines 1..=12, blank at 13, smaller at 14..=17.
+    // New: larger at lines 1..=11, blank at 12, smaller at 13..=16.
     let new = format!("{larger}\n\n{smaller}\n");
 
     let result = diff_with_moves(&old, &new);
@@ -380,7 +380,7 @@ fn marker_anchor_walk_tree(root: &TreeNode, visitor: &mut dyn TreeVisitor) {
     );
 
     assert_eq!(m.old_range, LineRange::new(1, 5));
-    assert_eq!(m.new_range, LineRange::new(14, 18));
+    assert_eq!(m.new_range, LineRange::new(13, 17));
     assert_eq!(m.old_lines.len(), m.old_range.len());
     assert_eq!(m.new_lines.len(), m.new_range.len());
     assert_eq!(m.old_lines.len(), m.new_lines.len());
