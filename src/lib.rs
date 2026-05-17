@@ -200,15 +200,6 @@ struct IndexedLine<'a> {
     content: &'a str,
 }
 
-/// An inclusive range of positions into a `Vec<IndexedLine>`. Points at
-/// a maximal contiguous run of entries whose file indices increment
-/// by one (i.e. an imara-diff hunk in our entry-list representation).
-#[derive(Clone, Copy, Debug)]
-struct EntryRange {
-    start: usize,
-    end: usize,
-}
-
 /// Slider direction. A hunk can shift down (its first entry leaves, a
 /// new entry appears just below) or up (its last entry leaves, a new
 /// entry appears just above), provided the boundary line has the same
@@ -219,20 +210,30 @@ enum SlideDir {
     Up,
 }
 
-/// Maximal contiguous runs of file indices in `subject`. Each returned
-/// range is inclusive on both ends and indexes into `subject`.
-fn find_hunks(subject: &[IndexedLine]) -> Vec<EntryRange> {
-    let mut hunks = Vec::new();
-    let mut i = 0;
-    while i < subject.len() {
-        let mut j = i;
-        while j + 1 < subject.len() && subject[j].file_idx + 1 == subject[j + 1].file_idx {
-            j += 1;
-        }
-        hunks.push(EntryRange { start: i, end: j });
-        i = j + 1;
+/// A half-open range `[start, end)` of positions in `subject` covered by
+/// one slider hunk -- a maximal run with consecutive file indices.
+#[derive(Clone, Copy)]
+struct Hunk {
+    start: usize,
+    end: usize,
+}
+
+impl Hunk {
+    fn len(&self) -> usize {
+        self.end - self.start
     }
-    hunks
+}
+
+/// A legal slide on a hunk. Produced by [`propose_slide`] (pure), then
+/// scored by [`metric_after_slide`] and (if it improves the metric)
+/// committed by [`apply_slide`].
+#[derive(Clone, Copy)]
+struct SlideOp<'a> {
+    hunk: Hunk,
+    direction: SlideDir,
+    /// The line being traded in: replaces the boundary entry that the
+    /// slide moves out of the hunk.
+    new_entry: IndexedLine<'a>,
 }
 
 /// Longest run of consecutive content-equal lines that, on the `other`
@@ -241,11 +242,10 @@ fn find_hunks(subject: &[IndexedLine]) -> Vec<EntryRange> {
 /// move detection would find on this hunk's slice.
 ///
 /// **Invariant:** `subject` must be a single hunk -- a slice whose file
-/// indices already increment by 1. Callers pass `&full_subject[start..=end]`
-/// where `(start, end)` came from `find_hunks`. Because of that, the
-/// subject-side file-idx consecutiveness check is implicit and only the
-/// `other` side needs the explicit check (its slice spans multiple
-/// hunks, separated by gaps).
+/// indices already increment by 1. Callers pass `&full_subject[hunk.start..hunk.end]`.
+/// Because of that, the subject-side file-idx consecutiveness check is
+/// implicit and only the `other` side needs the explicit check (its
+/// slice spans multiple hunks, separated by gaps).
 ///
 /// `other_by_content` is a precomputed index from content -> positions in
 /// `other`. It lets us skip every `j` whose content can't match
@@ -256,16 +256,29 @@ fn longest_consecutive_match(
     other: &[IndexedLine],
     other_by_content: &HashMap<&str, Vec<usize>>,
 ) -> usize {
+    longest_consecutive_match_with(subject.len(), |i| subject[i], other, other_by_content)
+}
+
+/// Variant of [`longest_consecutive_match`] that reads the subject hunk
+/// through a closure. Lets the caller score a hypothetical hunk (e.g.
+/// the post-slide state) without materialising it -- the closure can
+/// substitute the swapped-in entry at the freed slot.
+fn longest_consecutive_match_with<'a>(
+    subject_len: usize,
+    subject_at: impl Fn(usize) -> IndexedLine<'a>,
+    other: &[IndexedLine<'a>],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> usize {
     let mut best = 0;
-    for i in 0..subject.len() {
-        let Some(candidates) = other_by_content.get(subject[i].content) else {
+    for i in 0..subject_len {
+        let Some(candidates) = other_by_content.get(subject_at(i).content) else {
             continue;
         };
         for &j in candidates {
             let mut k = 0;
-            while i + k < subject.len()
+            while i + k < subject_len
                 && j + k < other.len()
-                && subject[i + k].content == other[j + k].content
+                && subject_at(i + k).content == other[j + k].content
                 && (k == 0 || other[j + k].file_idx == other[j + k - 1].file_idx + 1)
             {
                 k += 1;
@@ -278,110 +291,193 @@ fn longest_consecutive_match(
     best
 }
 
-/// Try to slide `hunk` in `subject` in `direction`. Returns the new
-/// subject if the slider condition holds (the boundary line content
-/// matches the line that would be traded in); otherwise `None`. Does
-/// not check whether the slide improves the alignment.
-fn try_slide<'a>(
+/// Pure: examine the boundary of `subject[hunk.start..hunk.end]` in
+/// `direction` and return the slide that would happen there if the
+/// slider condition (boundary content matches the line being traded in)
+/// holds. Reads only; does not consult `other`. Only checks *legality*;
+/// whether the slide is *beneficial* is decided elsewhere by comparing
+/// [`metric_after_slide`] against the current baseline.
+fn propose_slide<'a>(
     subject: &[IndexedLine<'a>],
-    hunk: EntryRange,
+    hunk: Hunk,
     direction: SlideDir,
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
-) -> Option<Vec<IndexedLine<'a>>> {
-    let first_fi = subject[hunk.start].file_idx;
-    let last_fi = subject[hunk.end].file_idx;
+) -> Option<SlideOp<'a>> {
+    let hunk_slice = &subject[hunk.start..hunk.end];
+    let first_fi = hunk_slice.first().unwrap().file_idx;
+    let last_fi = hunk_slice.last().unwrap().file_idx;
 
-    // boundary_idx is the entry leaving the hunk; insert_idx is the
-    // vec position where the new entry lands; target_fi is the file
-    // index of the line being traded in.
-    let (boundary_idx, insert_idx, target_fi) = match direction {
+    let (boundary_content, target_fi) = match direction {
         SlideDir::Down => {
-            let target = last_fi.checked_add(1).filter(|fi| *fi < source_lines.len())?;
-            (hunk.start, hunk.end, target)
+            let target = last_fi
+                .checked_add(1)
+                .filter(|fi| *fi < source_lines.len())?;
+            (hunk_slice.first().unwrap().content, target)
         }
         SlideDir::Up => {
             let target = first_fi.checked_sub(1)?;
-            (hunk.end, hunk.start, target)
+            (hunk_slice.last().unwrap().content, target)
         }
     };
 
     let target_content = normalise_line(source_lines[target_fi], mode);
-    if subject[boundary_idx].content != target_content {
+    if boundary_content != target_content {
         return None;
     }
 
-    let mut trial = subject.to_vec();
-    trial.remove(boundary_idx);
-    trial.insert(
-        insert_idx,
-        IndexedLine {
+    Some(SlideOp {
+        hunk,
+        direction,
+        new_entry: IndexedLine {
             file_idx: target_fi,
             content: target_content,
         },
-    );
-    Some(trial)
+    })
 }
 
-/// Visit every hunk and apply its best beneficial slide (if any).
-/// Returns `true` if any slide was applied across the pass.
+/// Pure: score the hunk's slice as it *would* look if `op` were applied.
+/// Substitutes the swapped-in entry at the freed slot via a closure --
+/// no allocation, no mutation of `subject`.
+fn metric_after_slide(
+    subject: &[IndexedLine],
+    op: &SlideOp,
+    other: &[IndexedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> usize {
+    let hunk_len = op.hunk.len();
+    let hunk_start = op.hunk.start;
+    longest_consecutive_match_with(
+        hunk_len,
+        |i| match op.direction {
+            // Slide-down: trial[hunk] = subject[start+1..end] ++ [new_entry].
+            SlideDir::Down => {
+                if i + 1 == hunk_len {
+                    op.new_entry
+                } else {
+                    subject[hunk_start + i + 1]
+                }
+            }
+            // Slide-up:   trial[hunk] = [new_entry] ++ subject[start..end-1].
+            SlideDir::Up => {
+                if i == 0 {
+                    op.new_entry
+                } else {
+                    subject[hunk_start + i - 1]
+                }
+            }
+        },
+        other,
+        other_by_content,
+    )
+}
+
+/// Apply `op` in place. Shifts the entries inside the hunk by one slot
+/// (`copy_within`) and overwrites the freed slot with `new_entry`.
+/// Touches no entry outside the hunk; the length of `subject` is
+/// unchanged.
+fn apply_slide<'a>(subject: &mut [IndexedLine<'a>], op: &SlideOp<'a>) {
+    let Hunk { start, end } = op.hunk;
+    match op.direction {
+        SlideDir::Down => {
+            subject.copy_within(start + 1..end, start);
+            subject[end - 1] = op.new_entry;
+        }
+        SlideDir::Up => {
+            subject.copy_within(start..end - 1, start + 1);
+            subject[start] = op.new_entry;
+        }
+    }
+}
+
+/// Iterator over the maximal runs of consecutive file indices in
+/// `subject`. Each yielded `Hunk` covers one such run, in left-to-right
+/// order.
+fn hunk_ranges<'a>(subject: &'a [IndexedLine<'a>]) -> impl Iterator<Item = Hunk> + 'a {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start >= subject.len() {
+            return None;
+        }
+        let mut end = start + 1;
+        while end < subject.len() && subject[end - 1].file_idx + 1 == subject[end].file_idx {
+            end += 1;
+        }
+        let hunk = Hunk { start, end };
+        start = end;
+        Some(hunk)
+    })
+}
+
+/// Visit every hunk and apply its best beneficial slides. Returns
+/// `true` if any slide was applied across the pass.
 ///
-/// Safety of mid-iteration mutation: a slide is a `Vec::remove` + a
-/// `Vec::insert` whose positions are BOTH inside the hunk's
-/// `[start, end]` vec range. Net length change is zero, and any vec
-/// position strictly outside that range still refers to the same entry
-/// it did before. So hunks discovered earlier by `find_hunks` keep
-/// their `(start, end)` indices pointing at the right entries even
-/// after we mutate `subject` for an earlier hunk.
+/// Safety of mid-iteration mutation: a slide shifts entries strictly
+/// inside the hunk's `[start, end)` vec range and writes one new entry
+/// in the freed slot. Length is unchanged, and any vec position outside
+/// that range still refers to the same entry it did before. So hunks
+/// collected up-front keep pointing at the right entries even after we
+/// mutate `subject` for an earlier hunk.
 ///
 /// Two hunks may merge in the file-index sense after a slide (if A's
 /// new last_fi becomes contiguous with B's first_fi). The current pass
 /// keeps treating them as separate; the merge surfaces on the next
-/// outer pass when `find_hunks` is called fresh. That's a missed
-/// opportunity within the current pass, not a correctness bug.
+/// outer pass when the hunk walk is redone. That's a missed opportunity
+/// within the current pass, not a correctness bug.
 fn try_apply_slides_pass<'a>(
-    subject: &mut Vec<IndexedLine<'a>>,
-    other: &[IndexedLine],
+    subject: &mut [IndexedLine<'a>],
+    other: &[IndexedLine<'a>],
     other_by_content: &HashMap<&str, Vec<usize>>,
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) -> bool {
+    // Collect first so the immutable borrow on `subject` from
+    // `hunk_ranges` is released before we start mutating.
+    let hunks: Vec<Hunk> = hunk_ranges(subject).collect();
     let mut any_applied = false;
-    for hunk in find_hunks(subject) {
-        // Track the current per-hunk metric across slides on this hunk
-        // so we don't recompute the baseline every iteration. A
-        // successful slide's trial metric becomes the new baseline.
-        let mut current_metric = longest_consecutive_match(
-            &subject[hunk.start..=hunk.end],
-            other,
-            other_by_content,
-        );
-        // For each direction, keep sliding until that direction stops
-        // improving. Multi-line slide chains saturate in their own
-        // direction; we only switch to the other direction once the
-        // first is exhausted. The strict-improvement guard (the metric
-        // is bounded by `min(L, O)`) guarantees each inner loop
-        // terminates without an explicit cap.
-        for direction in [SlideDir::Down, SlideDir::Up] {
-            loop {
-                let Some(trial) = try_slide(subject, hunk, direction, source_lines, mode) else {
-                    break;
-                };
-                let trial_metric = longest_consecutive_match(
-                    &trial[hunk.start..=hunk.end],
-                    other,
-                    other_by_content,
-                );
-                if trial_metric <= current_metric {
-                    break;
-                }
-                *subject = trial;
-                current_metric = trial_metric;
-                any_applied = true;
-            }
+    for hunk in hunks {
+        if saturate_hunk(subject, hunk, other, other_by_content, source_lines, mode) {
+            any_applied = true;
         }
     }
     any_applied
+}
+
+/// Saturate one hunk: from the current state, take as many beneficial
+/// slides as possible in each direction (saturating one direction
+/// before switching to the other). Returns `true` if any slide strictly
+/// improved the per-hunk metric.
+///
+/// Multi-line slide chains saturate within their own direction before
+/// we switch. The strict-improvement guard (metric bounded by
+/// `min(hunk_len, other_len)`) guarantees the inner `while let`
+/// terminates. `current > baseline` is equivalent to "at least one
+/// slide was applied" because every applied slide strictly increases
+/// the metric.
+fn saturate_hunk<'a>(
+    subject: &mut [IndexedLine<'a>],
+    hunk: Hunk,
+    other: &[IndexedLine<'a>],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+    source_lines: &'a [&'a str],
+    mode: WhitespaceMode,
+) -> bool {
+    let baseline =
+        longest_consecutive_match(&subject[hunk.start..hunk.end], other, other_by_content);
+    let mut current = baseline;
+
+    for direction in [SlideDir::Down, SlideDir::Up] {
+        while let Some(op) = propose_slide(subject, hunk, direction, source_lines, mode) {
+            let trial = metric_after_slide(subject, &op, other, other_by_content);
+            if trial <= current {
+                break;
+            }
+            apply_slide(subject, &op);
+            current = trial;
+        }
+    }
+
+    current > baseline
 }
 
 /// Slider redistribution: shift hunk boundaries to improve per-hunk
@@ -394,8 +490,8 @@ fn try_apply_slides_pass<'a>(
 /// the strict guard the algorithm would loop applying then reversing
 /// one of those slides.
 fn apply_sliders<'a>(
-    subject: &mut Vec<IndexedLine<'a>>,
-    other: &[IndexedLine],
+    subject: &mut [IndexedLine<'a>],
+    other: &[IndexedLine<'a>],
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) {
@@ -411,8 +507,8 @@ fn apply_sliders<'a>(
     // handled by the inner loop in `try_apply_slides_pass`). The outer
     // cap exists only because slides on one hunk can occasionally merge
     // it with an adjacent hunk in the file-index sense, which exposes
-    // the merged hunk for further sliding on the NEXT pass when
-    // `find_hunks` is recomputed. In practice this triggers a single
+    // the merged hunk for further sliding on the NEXT pass when the
+    // hunk walk is redone. In practice this triggers a single
     // additional pass at most; the cap is defensive.
     const MAX_SLIDER_PASSES: usize = 8;
     for _ in 0..MAX_SLIDER_PASSES {
@@ -455,10 +551,9 @@ impl<'a> Iterator for NormalisedLines<'a> {
             // Same as `imara_diff::sources::lines`: token includes the
             // trailing newline so CRLF and LF differ.
             WhitespaceMode::Exact => raw,
-            WhitespaceMode::IgnoreLineEndings => raw
-                .strip_suffix('\n')
-                .unwrap_or(raw)
-                .trim_end_matches('\r'),
+            WhitespaceMode::IgnoreLineEndings => {
+                raw.strip_suffix('\n').unwrap_or(raw).trim_end_matches('\r')
+            }
             WhitespaceMode::IgnoreSurrounding => raw.trim(),
         })
     }
@@ -713,17 +808,14 @@ fn compute_candidate_block(
     let len = deleted[deleted_start..]
         .iter()
         .zip(added[added_start..].iter())
-        .scan(
-            None::<(usize, usize)>,
-            |prev, (del, add)| {
-                let is_match = del.content == add.content
-                    && prev.map_or(true, |(pd, pa)| {
-                        del.file_idx == pd + 1 && add.file_idx == pa + 1
-                    });
-                *prev = Some((del.file_idx, add.file_idx));
-                Some(is_match)
-            },
-        )
+        .scan(None::<(usize, usize)>, |prev, (del, add)| {
+            let is_match = del.content == add.content
+                && prev.map_or(true, |(pd, pa)| {
+                    del.file_idx == pd + 1 && add.file_idx == pa + 1
+                });
+            *prev = Some((del.file_idx, add.file_idx));
+            Some(is_match)
+        })
         .take_while(|&m| m)
         .count();
 
