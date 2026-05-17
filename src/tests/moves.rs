@@ -1,8 +1,8 @@
 //! Move detection: function swaps, paragraph reorders, struct-field
 //! reorders, similar blocks, range correctness, and threshold suppression.
 
-use crate::*;
 use super::*;
+use crate::*;
 
 /// When two functions of distinct sizes swap, only the smaller is reported
 /// as a move.  The larger is the LCS anchor and must not appear in the
@@ -169,16 +169,18 @@ I would close my eyes between paragraphs and just breathe it in.";
     let result = diff_with_moves(&old, &new);
 
     let mv = pick_moves(&result);
-    assert_eq!(mv.len(), 1, "expected exactly one move (paragraph C), got {result:#?}");
-    assert!(
-        contains_substring_sequence(
-            &mv[0].new_lines,
-            &[
-                "What I remember most clearly is the smell",
-                "I would close my eyes between paragraphs",
-            ],
-        )
+    assert_eq!(
+        mv.len(),
+        1,
+        "expected exactly one move (paragraph C), got {result:#?}"
     );
+    assert!(contains_substring_sequence(
+        &mv[0].new_lines,
+        &[
+            "What I remember most clearly is the smell",
+            "I would close my eyes between paragraphs",
+        ],
+    ));
 
     for needle in [
         "old library, I was struck by the silence",
@@ -246,18 +248,24 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
     assert_eq!(adds.len(), 1);
     assert!(pick_mods(&result).is_empty());
 
-    assert!(mv[0]
-        .new_lines
-        .iter()
-        .any(|l| l.contains("fn helper_format_currency")));
-    assert!(dels[0]
-        .old_content
-        .iter()
-        .any(|l| l.contains("fn helper_legacy_unused")));
-    assert!(adds[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("fn helper_format_percentage")));
+    assert!(
+        mv[0]
+            .new_lines
+            .iter()
+            .any(|l| l.contains("fn helper_format_currency"))
+    );
+    assert!(
+        dels[0]
+            .old_content
+            .iter()
+            .any(|l| l.contains("fn helper_legacy_unused"))
+    );
+    assert!(
+        adds[0]
+            .new_content
+            .iter()
+            .any(|l| l.contains("fn helper_format_percentage"))
+    );
 
     for needle in [
         "fn anchor_format_record",
@@ -317,7 +325,9 @@ fn rebuild_search_index(store: &DocumentStore, opts: IndexOpts) -> IndexReport {
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     let m = mv[0];
     assert!(
-        m.new_lines.iter().any(|l| l.contains("fn dispatch_request"))
+        m.new_lines
+            .iter()
+            .any(|l| l.contains("fn dispatch_request"))
     );
     let section_count = m
         .new_lines
@@ -376,7 +386,9 @@ fn marker_anchor_walk_tree(root: &TreeNode, visitor: &mut dyn TreeVisitor) {
     let m = mv[0];
 
     assert!(
-        m.new_lines.iter().any(|l| l.contains("fn marker_helper_serialise_id"))
+        m.new_lines
+            .iter()
+            .any(|l| l.contains("fn marker_helper_serialise_id"))
     );
 
     assert_eq!(m.old_range, LineRange::new(1, 5));
@@ -434,16 +446,14 @@ pub struct ServiceConfig {
 
     let mv = pick_moves(&result);
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
-    assert!(
-        contains_substring_sequence(
-            &mv[0].new_lines,
-            &[
-                "pub enable_tls: bool",
-                "pub certificate_path: PathBuf",
-                "pub private_key_path: PathBuf",
-            ],
-        )
-    );
+    assert!(contains_substring_sequence(
+        &mv[0].new_lines,
+        &[
+            "pub enable_tls: bool",
+            "pub certificate_path: PathBuf",
+            "pub private_key_path: PathBuf",
+        ],
+    ));
 
     for needle in [
         "pub struct ServiceConfig {",
@@ -525,13 +535,28 @@ fn pipeline_beta_run(input: BetaInput) -> BetaOutput {
     assert_eq!(mv.len(), 2, "expected exactly two moves, got {result:#?}");
 
     for m in &mv {
-        let has_alpha_sig = m.new_lines.iter().any(|l| l.contains("fn pipeline_alpha_run"));
-        let has_beta_sig = m.new_lines.iter().any(|l| l.contains("fn pipeline_beta_run"));
-        let has_alpha_body = m.new_lines.iter().any(|l| l.contains("alpha_specific_processing"));
-        let has_beta_body = m.new_lines.iter().any(|l| l.contains("beta_specific_processing"));
+        let has_alpha_sig = m
+            .new_lines
+            .iter()
+            .any(|l| l.contains("fn pipeline_alpha_run"));
+        let has_beta_sig = m
+            .new_lines
+            .iter()
+            .any(|l| l.contains("fn pipeline_beta_run"));
+        let has_alpha_body = m
+            .new_lines
+            .iter()
+            .any(|l| l.contains("alpha_specific_processing"));
+        let has_beta_body = m
+            .new_lines
+            .iter()
+            .any(|l| l.contains("beta_specific_processing"));
 
         if has_alpha_sig {
-            assert!(has_alpha_body, "alpha signature must travel with alpha body");
+            assert!(
+                has_alpha_body,
+                "alpha signature must travel with alpha body"
+            );
             assert!(!has_beta_body, "alpha move must not contain beta body");
         }
         if has_beta_sig {
@@ -608,14 +633,22 @@ fn added_new_function() { brand_new_logic(); }
     let dels = pick_deletions(&result);
     let adds = pick_additions(&result);
 
-    assert_eq!(mv.len(), 1, "expected exactly one move (3 lines), got {result:#?}");
+    assert_eq!(
+        mv.len(),
+        1,
+        "expected exactly one move (3 lines), got {result:#?}"
+    );
     assert_eq!(
         dels.len(),
         2,
         "expected TWO separate deletion hunks (top and bottom); merging \
          them into one is the chunk_by bug.  got {result:#?}"
     );
-    assert_eq!(adds.len(), 1, "expected exactly one addition (the new function)");
+    assert_eq!(
+        adds.len(),
+        1,
+        "expected exactly one addition (the new function)"
+    );
 
     let top = dels
         .iter()
@@ -623,14 +656,23 @@ fn added_new_function() { brand_new_logic(); }
         .expect("top deletion missing");
     let bottom = dels
         .iter()
-        .find(|d| d.old_content.iter().any(|l| l.contains("deletion_at_bottom")))
+        .find(|d| {
+            d.old_content
+                .iter()
+                .any(|l| l.contains("deletion_at_bottom"))
+        })
         .expect("bottom deletion missing");
     assert!(
-        !top.old_content.iter().any(|l| l.contains("deletion_at_bottom")),
+        !top.old_content
+            .iter()
+            .any(|l| l.contains("deletion_at_bottom")),
         "top deletion must not contain bottom content: {top:#?}"
     );
     assert!(
-        !bottom.old_content.iter().any(|l| l.contains("deletion_at_top")),
+        !bottom
+            .old_content
+            .iter()
+            .any(|l| l.contains("deletion_at_top")),
         "bottom deletion must not contain top content: {bottom:#?}"
     );
 
@@ -649,7 +691,8 @@ fn added_new_function() { brand_new_logic(); }
                     line,
                     old_lines[file_idx],
                     "old_content[{k}] of hunk at {:?} must equal old file line {}",
-                    h.old_range, file_idx + 1,
+                    h.old_range,
+                    file_idx + 1,
                 );
             }
         }
@@ -665,7 +708,8 @@ fn added_new_function() { brand_new_logic(); }
                     line,
                     new_lines[file_idx],
                     "new_content[{k}] of hunk at {:?} must equal new file line {}",
-                    h.new_range, file_idx + 1,
+                    h.new_range,
+                    file_idx + 1,
                 );
             }
         }
@@ -708,20 +752,27 @@ fn big_helper_render_document(doc: &Document, target: &mut Output) -> io::Result
     };
     let result = diff_with_moves_config(&old, &new, &cfg);
 
-    assert!(pick_moves(&result).is_empty(), "threshold must suppress moves");
+    assert!(
+        pick_moves(&result).is_empty(),
+        "threshold must suppress moves"
+    );
 
     let dels = pick_deletions(&result);
     let adds = pick_additions(&result);
     assert_eq!(dels.len(), 1);
     assert_eq!(adds.len(), 1);
-    assert!(dels[0]
-        .old_content
-        .iter()
-        .any(|l| l.contains("fn small_helper_emit_token")));
-    assert!(adds[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("fn small_helper_emit_token")));
+    assert!(
+        dels[0]
+            .old_content
+            .iter()
+            .any(|l| l.contains("fn small_helper_emit_token"))
+    );
+    assert!(
+        adds[0]
+            .new_content
+            .iter()
+            .any(|l| l.contains("fn small_helper_emit_token"))
+    );
 
     for needle in [
         "fn big_helper_render_document",

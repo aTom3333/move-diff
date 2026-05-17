@@ -118,7 +118,14 @@ pub fn side_by_side<W: Write>(
                     Some(t) => Cell::phantom(m.new_range.start + k, t),
                     None => Cell::spacer(),
                 };
-                write_row(out, colour, left, Style::MoveReal, right, Style::MovePhantom)?;
+                write_row(
+                    out,
+                    colour,
+                    left,
+                    Style::MoveReal,
+                    right,
+                    Style::MovePhantom,
+                )?;
             }
             old_i += m.old_lines.len();
             continue;
@@ -157,7 +164,14 @@ pub fn side_by_side<W: Write>(
                     Some(t) => Cell::real(new_i + k, t, '~'),
                     None => Cell::spacer(),
                 };
-                write_row(out, colour, left, Style::MovePhantom, right, Style::MoveReal)?;
+                write_row(
+                    out,
+                    colour,
+                    left,
+                    Style::MovePhantom,
+                    right,
+                    Style::MoveReal,
+                )?;
             }
             new_i += m.new_lines.len();
             continue;
@@ -281,13 +295,25 @@ struct Cell<'a> {
 
 impl<'a> Cell<'a> {
     fn real(line_no: usize, text: &'a str, marker: char) -> Self {
-        Self { line_no: Some(line_no), text, marker }
+        Self {
+            line_no: Some(line_no),
+            text,
+            marker,
+        }
     }
     fn phantom(line_no: usize, text: &'a str) -> Self {
-        Self { line_no: Some(line_no), text, marker: '#' }
+        Self {
+            line_no: Some(line_no),
+            text,
+            marker: '#',
+        }
     }
     fn spacer() -> Self {
-        Self { line_no: None, text: "", marker: ' ' }
+        Self {
+            line_no: None,
+            text: "",
+            marker: ' ',
+        }
     }
 }
 

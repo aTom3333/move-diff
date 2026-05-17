@@ -19,9 +19,13 @@ fn line_with_left(output: &str, needle: &str) -> String {
     output
         .lines()
         .find(|l| {
-            let Some(first) = l.find(SEP) else { return false };
+            let Some(first) = l.find(SEP) else {
+                return false;
+            };
             let after_first = first + SEP.len();
-            let Some(rel) = l[after_first..].find(SEP) else { return false };
+            let Some(rel) = l[after_first..].find(SEP) else {
+                return false;
+            };
             let second = after_first + rel;
             l[after_first..second].contains(needle)
         })
@@ -63,8 +67,14 @@ fn config_buffer_size() -> usize {
         row.contains("16384"),
         "the modification must be on a single row; got row {row:?} in full output:\n{output}"
     );
-    assert!(row.contains("- "), "row should carry the `-` marker on the left: {row:?}");
-    assert!(row.contains("+ "), "row should carry the `+` marker on the right: {row:?}");
+    assert!(
+        row.contains("- "),
+        "row should carry the `-` marker on the left: {row:?}"
+    );
+    assert!(
+        row.contains("+ "),
+        "row should carry the `+` marker on the right: {row:?}"
+    );
 
     // Unchanged context above and below must still render with the ` ` marker.
     assert!(
@@ -107,8 +117,14 @@ fn before() {
     // The second paired row carries `b` on the left and a spacer on the
     // right (so no `x`, no `+`, no right-side line number for that row).
     let row_b = line_with_left(&output, "    b");
-    assert!(!row_b.contains("    x"), "second paired row must not duplicate the new line: {row_b:?}");
+    assert!(
+        !row_b.contains("    x"),
+        "second paired row must not duplicate the new line: {row_b:?}"
+    );
     // Only one `+ ` should appear in the whole output (on the row_a line).
     let plus_count = output.matches("+ ").count();
-    assert_eq!(plus_count, 1, "expected exactly one `+ ` marker, got {plus_count}:\n{output}");
+    assert_eq!(
+        plus_count, 1,
+        "expected exactly one `+ ` marker, got {plus_count}:\n{output}"
+    );
 }

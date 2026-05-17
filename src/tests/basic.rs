@@ -1,8 +1,8 @@
 //! Basic cases: no change, pure addition, pure deletion, full rewrite,
 //! empty files, and the API helper sanity check on `LineHunk`.
 
-use crate::*;
 use super::*;
+use crate::*;
 
 #[test]
 fn identical_real_world_file_produces_no_changes() {
@@ -34,7 +34,11 @@ pub fn build_default_router() -> RequestRouter {{\n\
     assert!(pick_deletions(&result).is_empty());
     assert!(pick_mods(&result).is_empty());
     let adds = pick_additions(&result);
-    assert_eq!(adds.len(), 1, "expected exactly one addition, got {adds:#?}");
+    assert_eq!(
+        adds.len(),
+        1,
+        "expected exactly one addition, got {adds:#?}"
+    );
     assert!(
         adds[0]
             .new_content
@@ -138,14 +142,18 @@ fn modern_evaluate_metric(input: &ModernInput) -> ModernMetric {
     let adds = pick_additions(&result);
     assert_eq!(dels.len(), 1);
     assert_eq!(adds.len(), 1);
-    assert!(dels[0]
-        .old_content
-        .iter()
-        .any(|l| l.contains("fn legacy_compute_score")));
-    assert!(adds[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("fn modern_evaluate_metric")));
+    assert!(
+        dels[0]
+            .old_content
+            .iter()
+            .any(|l| l.contains("fn legacy_compute_score"))
+    );
+    assert!(
+        adds[0]
+            .new_content
+            .iter()
+            .any(|l| l.contains("fn modern_evaluate_metric"))
+    );
 
     for entry in &result {
         if let DiffEntry::Hunk(h) = entry {

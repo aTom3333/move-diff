@@ -2,8 +2,8 @@
 //! CRLF/LF transparently and trims leading/trailing whitespace for move
 //! detection. These tests cover both the defaults and explicit overrides.
 
-use crate::*;
 use super::*;
+use crate::*;
 
 /// Identical content with different line endings is identical content and
 /// must produce no entries under the default config (base mode is
@@ -99,10 +99,7 @@ fn anchor_keep(arg: &Arg) -> Output {
         mv[0]
     );
     assert!(
-        mv[0]
-            .new_lines
-            .iter()
-            .any(|l| l.contains("do_small_thing")),
+        mv[0].new_lines.iter().any(|l| l.contains("do_small_thing")),
         "the move must include the body lines, got {:#?}",
         mv[0]
     );
@@ -173,9 +170,16 @@ fn cli_run_main_loop(args: CliArgs) -> CliExit {
 
     let baseline_mv = pick_moves(&baseline);
     let result_mv = pick_moves(&result);
-    assert_eq!(baseline_mv.len(), 1, "LF baseline should have exactly one move");
+    assert_eq!(
+        baseline_mv.len(),
+        1,
+        "LF baseline should have exactly one move"
+    );
     for (b, r) in baseline_mv.iter().zip(result_mv.iter()) {
-        assert_eq!(b.new_range, r.new_range, "move positions should match baseline");
+        assert_eq!(
+            b.new_range, r.new_range,
+            "move positions should match baseline"
+        );
     }
 
     for needle in [

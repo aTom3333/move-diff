@@ -3,8 +3,8 @@
 //! separate addition and deletion.  These tests target /desired/ behaviour
 //! and are expected to fail until grouping is implemented.
 
-use crate::*;
 use super::*;
+use crate::*;
 
 /// An in-place edit of a single line is exactly one `LineHunk` with both
 /// `old_content` and `new_content` populated.  No moves, no standalone
@@ -39,7 +39,10 @@ fn config_buffer_size() -> usize {
 ";
     let result = diff_with_moves(old, new);
 
-    assert!(pick_moves(&result).is_empty(), "no moves expected for an in-place change");
+    assert!(
+        pick_moves(&result).is_empty(),
+        "no moves expected for an in-place change"
+    );
 
     let mods = pick_mods(&result);
     assert_eq!(
@@ -104,14 +107,24 @@ fn small_function(input: &Input) -> Output {
 
     let above = mv.iter().find(|m| {
         m.new_lines.iter().any(|l| l.contains("fn small_function"))
-            && m.new_lines.iter().any(|l| l.contains("compute_alpha_value"))
+            && m.new_lines
+                .iter()
+                .any(|l| l.contains("compute_alpha_value"))
             && m.new_lines.iter().any(|l| l.contains("compute_beta_value"))
     });
     let below = mv.iter().find(|m| {
-        m.new_lines.iter().any(|l| l.contains("consolidate(alpha, beta, gamma)"))
+        m.new_lines
+            .iter()
+            .any(|l| l.contains("consolidate(alpha, beta, gamma)"))
     });
-    assert!(above.is_some(), "expected a move covering the lines above the change");
-    assert!(below.is_some(), "expected a move covering the lines below the change");
+    assert!(
+        above.is_some(),
+        "expected a move covering the lines above the change"
+    );
+    assert!(
+        below.is_some(),
+        "expected a move covering the lines below the change"
+    );
 
     let mods = pick_mods(&result);
     assert_eq!(
@@ -237,8 +250,12 @@ fn process_payload(payload: Payload) -> Output {
     // The modified raw_signature line is one grouped modification with the
     // old line on one side and the new line on the other.
     let sig_mod = pick_mods(&result).into_iter().find(|h| {
-        h.old_content.iter().any(|l| l.contains("compute_signature(&header"))
-            && h.new_content.iter().any(|l| l.contains("compute_signature_v2(&header"))
+        h.old_content
+            .iter()
+            .any(|l| l.contains("compute_signature(&header"))
+            && h.new_content
+                .iter()
+                .any(|l| l.contains("compute_signature_v2(&header"))
     });
     assert!(
         sig_mod.is_some(),
@@ -248,7 +265,9 @@ fn process_payload(payload: Payload) -> Output {
     // The new context line is a pure addition.  It must not appear in any
     // modification hunk and must not appear in any move.
     let context_add = pick_additions(&result).into_iter().find(|h| {
-        h.new_content.iter().any(|l| l.contains("let context = build_context"))
+        h.new_content
+            .iter()
+            .any(|l| l.contains("let context = build_context"))
     });
     assert!(
         context_add.is_some(),
@@ -270,7 +289,9 @@ fn process_payload(payload: Payload) -> Output {
     for a in pick_additions(&result) {
         if a.new_content.iter().any(|l| l.contains("build_context")) {
             assert!(
-                !a.new_content.iter().any(|l| l.contains("compute_signature")),
+                !a.new_content
+                    .iter()
+                    .any(|l| l.contains("compute_signature")),
                 "the context addition must not include the modified raw_signature line, got {a:#?}"
             );
         }
@@ -278,7 +299,9 @@ fn process_payload(payload: Payload) -> Output {
 
     // The validated line is a pure deletion with the same isolation guarantees.
     let validated_del = pick_deletions(&result).into_iter().find(|h| {
-        h.old_content.iter().any(|l| l.contains("let validated = validate_envelope"))
+        h.old_content
+            .iter()
+            .any(|l| l.contains("let validated = validate_envelope"))
     });
     assert!(
         validated_del.is_some(),
@@ -286,14 +309,21 @@ fn process_payload(payload: Payload) -> Output {
     );
     for m in pick_mods(&result) {
         assert!(
-            !m.old_content.iter().any(|l| l.contains("validate_envelope")),
+            !m.old_content
+                .iter()
+                .any(|l| l.contains("validate_envelope")),
             "validate_envelope is purely deleted; must not appear in a modification: {m:#?}"
         );
     }
     for d in pick_deletions(&result) {
-        if d.old_content.iter().any(|l| l.contains("validate_envelope")) {
+        if d.old_content
+            .iter()
+            .any(|l| l.contains("validate_envelope"))
+        {
             assert!(
-                !d.old_content.iter().any(|l| l.contains("compute_signature")),
+                !d.old_content
+                    .iter()
+                    .any(|l| l.contains("compute_signature")),
                 "the validated deletion must not include the modified raw_signature line, got {d:#?}"
             );
         }
@@ -301,14 +331,16 @@ fn process_payload(payload: Payload) -> Output {
 
     // The unchanged-during-move header/body/metadata travel as one contiguous move.
     assert!(
-        pick_moves(&result).iter().any(|m| contains_substring_sequence(
-            &m.new_lines,
-            &[
-                "let header = extract_header",
-                "let body = extract_body",
-                "let metadata = parse_metadata",
-            ],
-        )),
+        pick_moves(&result)
+            .iter()
+            .any(|m| contains_substring_sequence(
+                &m.new_lines,
+                &[
+                    "let header = extract_header",
+                    "let body = extract_body",
+                    "let metadata = parse_metadata",
+                ],
+            )),
         "header/body/metadata must form a contiguous move, got {result:#?}"
     );
 
