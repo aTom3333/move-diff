@@ -191,6 +191,24 @@ fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
     }
 }
 
+/// A line that the base diff classified as deleted or added, tagged
+/// with its 0-based position in the source file. `content` is the
+/// move-mode-normalised form (a slice of the original input).
+#[derive(Clone, Copy, Debug)]
+struct IndexedLine<'a> {
+    file_idx: usize,
+    content: &'a str,
+}
+
+/// An inclusive range of positions into a `Vec<IndexedLine>`. Points at
+/// a maximal contiguous run of entries whose file indices increment
+/// by one (i.e. an imara-diff hunk in our entry-list representation).
+#[derive(Clone, Copy, Debug)]
+struct EntryRange {
+    start: usize,
+    end: usize,
+}
+
 /// Slider direction. A hunk can shift down (its first entry leaves, a
 /// new entry appears just below) or up (its last entry leaves, a new
 /// entry appears just above), provided the boundary line has the same
@@ -202,16 +220,16 @@ enum SlideDir {
 }
 
 /// Maximal contiguous runs of file indices in `subject`. Each returned
-/// `(start, end)` is inclusive on both ends and indexes into `subject`.
-fn find_hunks(subject: &[(usize, &str)]) -> Vec<(usize, usize)> {
+/// range is inclusive on both ends and indexes into `subject`.
+fn find_hunks(subject: &[IndexedLine]) -> Vec<EntryRange> {
     let mut hunks = Vec::new();
     let mut i = 0;
     while i < subject.len() {
         let mut j = i;
-        while j + 1 < subject.len() && subject[j].0 + 1 == subject[j + 1].0 {
+        while j + 1 < subject.len() && subject[j].file_idx + 1 == subject[j + 1].file_idx {
             j += 1;
         }
-        hunks.push((i, j));
+        hunks.push(EntryRange { start: i, end: j });
         i = j + 1;
     }
     hunks
@@ -221,17 +239,17 @@ fn find_hunks(subject: &[(usize, &str)]) -> Vec<(usize, usize)> {
 /// also consecutive on BOTH sides. This is the metric a slide is judged
 /// by: it directly reflects the longest move candidate that move
 /// detection would find on the hunk slice.
-fn longest_consecutive_match(subject: &[(usize, &str)], other: &[(usize, &str)]) -> usize {
+fn longest_consecutive_match(subject: &[IndexedLine], other: &[IndexedLine]) -> usize {
     let mut best = 0;
     for i in 0..subject.len() {
         for j in 0..other.len() {
             let mut k = 0;
             while i + k < subject.len()
                 && j + k < other.len()
-                && subject[i + k].1 == other[j + k].1
+                && subject[i + k].content == other[j + k].content
                 && (k == 0
-                    || (subject[i + k].0 == subject[i + k - 1].0 + 1
-                        && other[j + k].0 == other[j + k - 1].0 + 1))
+                    || (subject[i + k].file_idx == subject[i + k - 1].file_idx + 1
+                        && other[j + k].file_idx == other[j + k - 1].file_idx + 1))
             {
                 k += 1;
             }
@@ -248,15 +266,14 @@ fn longest_consecutive_match(subject: &[(usize, &str)], other: &[(usize, &str)])
 /// matches the line that would be traded in); otherwise `None`. Does
 /// not check whether the slide improves the alignment.
 fn try_slide<'a>(
-    subject: &[(usize, &'a str)],
-    hunk: (usize, usize),
+    subject: &[IndexedLine<'a>],
+    hunk: EntryRange,
     direction: SlideDir,
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
-) -> Option<Vec<(usize, &'a str)>> {
-    let (start, end) = hunk;
-    let first_fi = subject[start].0;
-    let last_fi = subject[end].0;
+) -> Option<Vec<IndexedLine<'a>>> {
+    let first_fi = subject[hunk.start].file_idx;
+    let last_fi = subject[hunk.end].file_idx;
 
     // boundary_idx is the entry leaving the hunk; insert_idx is the
     // vec position where the new entry lands; target_fi is the file
@@ -264,22 +281,28 @@ fn try_slide<'a>(
     let (boundary_idx, insert_idx, target_fi) = match direction {
         SlideDir::Down => {
             let target = last_fi.checked_add(1).filter(|fi| *fi < source_lines.len())?;
-            (start, end, target)
+            (hunk.start, hunk.end, target)
         }
         SlideDir::Up => {
             let target = first_fi.checked_sub(1)?;
-            (end, start, target)
+            (hunk.end, hunk.start, target)
         }
     };
 
     let target_content = normalise_line(source_lines[target_fi], mode);
-    if subject[boundary_idx].1 != target_content {
+    if subject[boundary_idx].content != target_content {
         return None;
     }
 
     let mut trial = subject.to_vec();
     trial.remove(boundary_idx);
-    trial.insert(insert_idx, (target_fi, target_content));
+    trial.insert(
+        insert_idx,
+        IndexedLine {
+            file_idx: target_fi,
+            content: target_content,
+        },
+    );
     Some(trial)
 }
 
@@ -287,19 +310,18 @@ fn try_slide<'a>(
 /// strictly improves the per-hunk consecutive-match metric against
 /// `other`. Returns `true` if any slide was applied.
 fn try_apply_one_slide<'a>(
-    subject: &mut Vec<(usize, &'a str)>,
-    other: &[(usize, &str)],
+    subject: &mut Vec<IndexedLine<'a>>,
+    other: &[IndexedLine],
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) -> bool {
-    for (start, end) in find_hunks(subject) {
-        let baseline = longest_consecutive_match(&subject[start..=end], other);
+    for hunk in find_hunks(subject) {
+        let baseline = longest_consecutive_match(&subject[hunk.start..=hunk.end], other);
         for direction in [SlideDir::Down, SlideDir::Up] {
-            let Some(trial) = try_slide(subject, (start, end), direction, source_lines, mode)
-            else {
+            let Some(trial) = try_slide(subject, hunk, direction, source_lines, mode) else {
                 continue;
             };
-            if longest_consecutive_match(&trial[start..=end], other) > baseline {
+            if longest_consecutive_match(&trial[hunk.start..=hunk.end], other) > baseline {
                 *subject = trial;
                 return true;
             }
@@ -318,8 +340,8 @@ fn try_apply_one_slide<'a>(
 /// the strict guard the algorithm would loop applying then reversing
 /// one of those slides.
 fn apply_sliders<'a>(
-    subject: &mut Vec<(usize, &'a str)>,
-    other: &[(usize, &str)],
+    subject: &mut Vec<IndexedLine<'a>>,
+    other: &[IndexedLine],
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
 ) {
@@ -428,21 +450,25 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     // normalises at least as leniently as the base diff.
     let move_mode = config.effective_move_whitespace();
 
-    let deleted: Vec<(usize, &str)> = old_lines_raw
+    let mut deleted: Vec<IndexedLine> = old_lines_raw
         .iter()
         .enumerate()
         .filter(|(idx, _)| diff.is_removed(*idx as u32))
-        .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
+        .map(|(idx, line)| IndexedLine {
+            file_idx: idx,
+            content: normalise_line(line, move_mode),
+        })
         .collect();
 
-    let mut added: Vec<(usize, &str)> = new_lines_raw
+    let mut added: Vec<IndexedLine> = new_lines_raw
         .iter()
         .enumerate()
         .filter(|(idx, _)| diff.is_added(*idx as u32))
-        .map(|(idx, line)| (idx, normalise_line(line, move_mode)))
+        .map(|(idx, line)| IndexedLine {
+            file_idx: idx,
+            content: normalise_line(line, move_mode),
+        })
         .collect();
-
-    let mut deleted = deleted;
 
     // Slider redistribution. Where imara left a slidable
     // boundary -- the first line of a hunk shares content with the line
@@ -459,8 +485,8 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     // Content-to-position index over added lines.
     let content_to_added_pos: HashMap<&str, Vec<usize>> = {
         let mut map: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (added_idx, (_, content)) in added.iter().enumerate() {
-            map.entry(*content).or_default().push(added_idx);
+        for (added_idx, entry) in added.iter().enumerate() {
+            map.entry(entry.content).or_default().push(added_idx);
         }
         map
     };
@@ -489,8 +515,12 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         let has_representative = deleted[candidate.deleted_start..]
             .iter()
             .take(candidate.len.into())
-            .any(|(_, line)| {
-                line.chars().filter(|c| c.is_alphanumeric()).count()
+            .any(|entry| {
+                entry
+                    .content
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count()
                     >= config.min_alphanumeric
             });
         if !has_representative {
@@ -507,8 +537,8 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
                 *au = true;
             });
 
-        let old_line_idx = deleted[candidate.deleted_start].0;
-        let new_line_idx = added[candidate.added_start].0;
+        let old_line_idx = deleted[candidate.deleted_start].file_idx;
+        let new_line_idx = added[candidate.added_start].file_idx;
         let line_count: usize = candidate.len.into();
 
         let old_block: Vec<String> = old_lines_raw
@@ -534,26 +564,24 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     }
 
     // Remaining unused deleted lines become deletion hunks, grouped by
-    // file-line consecutiveness.  Note: filter MUST come before enumerate
-    // so that `idx` counts only unused entries; otherwise the chunk_by key
-    // collapses non-adjacent file lines into a single hunk, producing
-    // hunks whose `old_content.len()` no longer matches `old_range.len()`.
+    // file-line consecutiveness.  Filter MUST come before enumerate so
+    // that `idx` counts only unused entries; otherwise the chunk_by key
+    // collapses non-adjacent file lines into a single hunk.
     for chunk in deleted
         .iter()
         .zip(deleted_used.iter())
         .filter(|(_, used)| !**used)
+        .map(|(entry, _)| entry)
         .enumerate()
-        .chunk_by(|(idx, (line, _))| line.0 as isize - *idx as isize)
+        .chunk_by(|(idx, entry)| entry.file_idx as isize - *idx as isize)
         .into_iter()
         .map(|(_, group)| group.collect::<Vec<_>>())
     {
-        let first = chunk.first().unwrap();
-        let last = chunk.last().unwrap();
-        let start_idx = first.1 .0 .0;
-        let end_idx = last.1 .0 .0 + 1;
+        let start_idx = chunk.first().unwrap().1.file_idx;
+        let end_idx = chunk.last().unwrap().1.file_idx + 1;
         let lines: Vec<String> = chunk
             .iter()
-            .map(|(_, ((idx, _), _))| old_lines_raw[*idx].to_string())
+            .map(|(_, entry)| old_lines_raw[entry.file_idx].to_string())
             .collect();
         // new_range is the placeholder (0..0): the current algorithm does
         // not compute the insertion point for a pure deletion.
@@ -566,24 +594,23 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         }));
     }
 
-    // Remaining unused added lines become addition hunks.  Same filter-
-    // before-enumerate ordering as above.
+    // Remaining unused added lines become addition hunks.  Same shape as
+    // the deleted side above.
     for chunk in added
         .iter()
         .zip(added_used.iter())
         .filter(|(_, used)| !**used)
+        .map(|(entry, _)| entry)
         .enumerate()
-        .chunk_by(|(idx, (line, _))| line.0 as isize - *idx as isize)
+        .chunk_by(|(idx, entry)| entry.file_idx as isize - *idx as isize)
         .into_iter()
         .map(|(_, group)| group.collect::<Vec<_>>())
     {
-        let first = chunk.first().unwrap();
-        let last = chunk.last().unwrap();
-        let start_idx = first.1 .0 .0;
-        let end_idx = last.1 .0 .0 + 1;
+        let start_idx = chunk.first().unwrap().1.file_idx;
+        let end_idx = chunk.last().unwrap().1.file_idx + 1;
         let lines: Vec<String> = chunk
             .iter()
-            .map(|(_, ((idx, _), _))| new_lines_raw[*idx].to_string())
+            .map(|(_, entry)| new_lines_raw[entry.file_idx].to_string())
             .collect();
         results.push(DiffEntry::Hunk(LineHunk {
             old_range: LineRange::new(0, 0),
@@ -610,8 +637,8 @@ struct CandidateBlock {
 /// Extend a candidate block forward as long as normalised lines match and
 /// file line numbers remain consecutive on both sides.
 fn compute_candidate_block(
-    deleted: &[(usize, &str)],
-    added: &[(usize, &str)],
+    deleted: &[IndexedLine],
+    added: &[IndexedLine],
     deleted_start: usize,
     added_start: usize,
     _config: &MoveConfig,
@@ -621,10 +648,12 @@ fn compute_candidate_block(
         .zip(added[added_start..].iter())
         .scan(
             None::<(usize, usize)>,
-            |prev, (&(dno, dline), &(ano, aline))| {
-                let is_match = dline == aline
-                    && prev.map_or(true, |(pd, pa)| dno == pd + 1 && ano == pa + 1);
-                *prev = Some((dno, ano));
+            |prev, (del, add)| {
+                let is_match = del.content == add.content
+                    && prev.map_or(true, |(pd, pa)| {
+                        del.file_idx == pd + 1 && add.file_idx == pa + 1
+                    });
+                *prev = Some((del.file_idx, add.file_idx));
                 Some(is_match)
             },
         )
@@ -641,28 +670,30 @@ fn compute_candidate_block(
 /// Build the list of candidate move blocks.  Only genuine block starts are
 /// emitted (positions whose predecessor on both sides did not also match).
 fn enumerate_candidate_blocks<'a>(
-    deleted: &[(usize, &'a str)],
-    added: &[(usize, &'a str)],
+    deleted: &[IndexedLine<'a>],
+    added: &[IndexedLine<'a>],
     content_to_added_pos: &HashMap<&'a str, Vec<usize>>,
     config: &MoveConfig,
 ) -> Vec<CandidateBlock> {
     let mut candidates = Vec::new();
 
-    for (deleted_idx, (deleted_line_no, deleted_line)) in deleted.iter().enumerate() {
-        let Some(matching) = content_to_added_pos.get(deleted_line) else {
+    for (deleted_idx, del_entry) in deleted.iter().enumerate() {
+        let Some(matching) = content_to_added_pos.get(del_entry.content) else {
             continue;
         };
         for &added_idx in matching {
             let is_interior = deleted_idx > 0 && added_idx > 0 && {
-                let (pd_no, pd_line) = deleted[deleted_idx - 1];
-                let (pa_no, pa_line) = added[added_idx - 1];
-                let (a_no, _) = added[added_idx];
-                pd_line == pa_line
-                    && *deleted_line_no == pd_no + 1
-                    && a_no == pa_no + 1
+                let prev_del = &deleted[deleted_idx - 1];
+                let prev_add = &added[added_idx - 1];
+                let curr_add = &added[added_idx];
+                prev_del.content == prev_add.content
+                    && del_entry.file_idx == prev_del.file_idx + 1
+                    && curr_add.file_idx == prev_add.file_idx + 1
             };
             if !is_interior {
-                if let Some(c) = compute_candidate_block(deleted, added, deleted_idx, added_idx, config) {
+                if let Some(c) =
+                    compute_candidate_block(deleted, added, deleted_idx, added_idx, config)
+                {
                     candidates.push(c);
                 }
             }
