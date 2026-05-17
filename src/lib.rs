@@ -191,30 +191,36 @@ fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
     }
 }
 
-/// Which side of the diff a delete/add vec lives on.
+/// Slider direction. A hunk can shift down (its first entry leaves, a
+/// new entry appears just below) or up (its last entry leaves, a new
+/// entry appears just above), provided the boundary line has the same
+/// content as the line it's trading with.
 #[derive(Clone, Copy)]
-enum Side {
-    Deleted,
-    Added,
+enum SlideDir {
+    Down,
+    Up,
 }
 
-/// Slider redistribution. See the call site for the conceptual overview;
-/// this function operates on one side (deleted or added) and tries to slide
-/// any slidable hunk in `subject` toward the other side's matching content.
-///
-/// A slide is applied when:
-/// - The hunk is a slide-up slider (last line of hunk equals the line
-///   just above it in the source file) or a slide-down slider (first
-///   line equals the line just below).
-/// - The line that the slide brings INTO the vec (at the new boundary)
-///   has matching content somewhere in `other`. This is a coarse check
-///   that the slide plausibly helps align with a move on the other side;
-///   sliders that don't satisfy it are skipped so we don't apply them
-///   pointlessly.
-/// Longest run of consecutive content-equal lines that also have
-/// consecutive file indices on BOTH sides. This is the metric we want a
-/// slider to improve: it directly reflects the longest move candidate
-/// move detection would find.
+/// Maximal contiguous runs of file indices in `subject`. Each returned
+/// `(start, end)` is inclusive on both ends and indexes into `subject`.
+fn find_hunks(subject: &[(usize, &str)]) -> Vec<(usize, usize)> {
+    let mut hunks = Vec::new();
+    let mut i = 0;
+    while i < subject.len() {
+        let mut j = i;
+        while j + 1 < subject.len() && subject[j].0 + 1 == subject[j + 1].0 {
+            j += 1;
+        }
+        hunks.push((i, j));
+        i = j + 1;
+    }
+    hunks
+}
+
+/// Longest run of consecutive content-equal lines whose file indices are
+/// also consecutive on BOTH sides. This is the metric a slide is judged
+/// by: it directly reflects the longest move candidate that move
+/// detection would find on the hunk slice.
 fn longest_consecutive_match(subject: &[(usize, &str)], other: &[(usize, &str)]) -> usize {
     let mut best = 0;
     for i in 0..subject.len() {
@@ -237,79 +243,91 @@ fn longest_consecutive_match(subject: &[(usize, &str)], other: &[(usize, &str)])
     best
 }
 
+/// Try to slide `hunk` in `subject` in `direction`. Returns the new
+/// subject if the slider condition holds (the boundary line content
+/// matches the line that would be traded in); otherwise `None`. Does
+/// not check whether the slide improves the alignment.
+fn try_slide<'a>(
+    subject: &[(usize, &'a str)],
+    hunk: (usize, usize),
+    direction: SlideDir,
+    source_lines: &'a [&'a str],
+    mode: WhitespaceMode,
+) -> Option<Vec<(usize, &'a str)>> {
+    let (start, end) = hunk;
+    let first_fi = subject[start].0;
+    let last_fi = subject[end].0;
+
+    // boundary_idx is the entry leaving the hunk; insert_idx is the
+    // vec position where the new entry lands; target_fi is the file
+    // index of the line being traded in.
+    let (boundary_idx, insert_idx, target_fi) = match direction {
+        SlideDir::Down => {
+            let target = last_fi.checked_add(1).filter(|fi| *fi < source_lines.len())?;
+            (start, end, target)
+        }
+        SlideDir::Up => {
+            let target = first_fi.checked_sub(1)?;
+            (end, start, target)
+        }
+    };
+
+    let target_content = normalise_line(source_lines[target_fi], mode);
+    if subject[boundary_idx].1 != target_content {
+        return None;
+    }
+
+    let mut trial = subject.to_vec();
+    trial.remove(boundary_idx);
+    trial.insert(insert_idx, (target_fi, target_content));
+    Some(trial)
+}
+
+/// Try every hunk and every direction; apply the first slide that
+/// strictly improves the per-hunk consecutive-match metric against
+/// `other`. Returns `true` if any slide was applied.
+fn try_apply_one_slide<'a>(
+    subject: &mut Vec<(usize, &'a str)>,
+    other: &[(usize, &str)],
+    source_lines: &'a [&'a str],
+    mode: WhitespaceMode,
+) -> bool {
+    for (start, end) in find_hunks(subject) {
+        let baseline = longest_consecutive_match(&subject[start..=end], other);
+        for direction in [SlideDir::Down, SlideDir::Up] {
+            let Some(trial) = try_slide(subject, (start, end), direction, source_lines, mode)
+            else {
+                continue;
+            };
+            if longest_consecutive_match(&trial[start..=end], other) > baseline {
+                *subject = trial;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Slider redistribution: shift hunk boundaries to improve per-hunk
+/// alignment with `other`. The metric is /per hunk/ -- comparing the
+/// longest aligned run between this hunk's slice and `other`, before
+/// vs after the slide -- so smaller hunks aren't starved by a much
+/// larger move elsewhere in the file. A slide is applied only when it
+/// strictly improves that metric, which also kills oscillation: a
+/// `}`-boundary hunk can usually slide in either direction, and without
+/// the strict guard the algorithm would loop applying then reversing
+/// one of those slides.
 fn apply_sliders<'a>(
     subject: &mut Vec<(usize, &'a str)>,
     other: &[(usize, &str)],
     source_lines: &'a [&'a str],
     mode: WhitespaceMode,
-    _side: Side,
 ) {
-    // Iterate until no beneficial slide applies. Each slide can open new
-    // ones; the cap on `subject.len()` covers pathological cases.
-    //
-    // The "improves" check is PER HUNK: we compare the longest aligned
-    // run between THIS hunk's slice and `other`, before vs after the
-    // slide. A global metric would starve smaller hunks -- a slide that
-    // improves a 4-line move from 3 to 4 would be rejected if some other
-    // hunk in the file already has a 10-line match, even though the
-    // smaller move is wholly unrelated to it.
+    // Apply slides one at a time until none improves any hunk. The cap
+    // covers pathological inputs; in practice the loop exits after a
+    // small number of iterations.
     for _ in 0..subject.len() {
-        let mut hunks: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < subject.len() {
-            let mut j = i;
-            while j + 1 < subject.len() && subject[j].0 + 1 == subject[j + 1].0 {
-                j += 1;
-            }
-            hunks.push((i, j));
-            i = j + 1;
-        }
-
-        let mut applied = false;
-
-        for (start, end) in hunks {
-            let first_fi = subject[start].0;
-            let last_fi = subject[end].0;
-            let baseline = longest_consecutive_match(&subject[start..=end], other);
-
-            // Slide-down slider: hunk's first line matches the line just
-            // below it, so we can shift the hunk down by one.
-            if last_fi + 1 < source_lines.len() {
-                let target_fi = last_fi + 1;
-                let first_content = normalise_line(source_lines[first_fi], mode);
-                let target_content = normalise_line(source_lines[target_fi], mode);
-                if first_content == target_content {
-                    let mut trial = subject.clone();
-                    trial.remove(start);
-                    trial.insert(end, (target_fi, target_content));
-                    if longest_consecutive_match(&trial[start..=end], other) > baseline {
-                        *subject = trial;
-                        applied = true;
-                        break;
-                    }
-                }
-            }
-
-            // Slide-up slider: hunk's last line matches the line just
-            // above it, so we can shift the hunk up by one.
-            if first_fi > 0 {
-                let target_fi = first_fi - 1;
-                let last_content = normalise_line(source_lines[last_fi], mode);
-                let target_content = normalise_line(source_lines[target_fi], mode);
-                if last_content == target_content {
-                    let mut trial = subject.clone();
-                    trial.remove(end);
-                    trial.insert(start, (target_fi, target_content));
-                    if longest_consecutive_match(&trial[start..=end], other) > baseline {
-                        *subject = trial;
-                        applied = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !applied {
+        if !try_apply_one_slide(subject, other, source_lines, mode) {
             break;
         }
     }
@@ -435,20 +453,8 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     // classified as delete/add (the total content set is preserved) and
     // can let move detection align a `}`, blank line, or separator
     // comment with its counterpart on the other side.
-    apply_sliders(
-        &mut added,
-        &deleted,
-        new_lines_raw.as_slice(),
-        move_mode,
-        Side::Added,
-    );
-    apply_sliders(
-        &mut deleted,
-        &added,
-        old_lines_raw.as_slice(),
-        move_mode,
-        Side::Deleted,
-    );
+    apply_sliders(&mut added, &deleted, new_lines_raw.as_slice(), move_mode);
+    apply_sliders(&mut deleted, &added, old_lines_raw.as_slice(), move_mode);
 
     // Content-to-position index over added lines.
     let content_to_added_pos: HashMap<&str, Vec<usize>> = {
