@@ -454,12 +454,17 @@ This keeps the line classification clean: every line ends up in
 exactly one of {unchanged, delete, add, move-source, move-destination}.
 
 *** Output assembly
-Lines still unclaimed after selection are emitted as =LineHunk= entries:
-- pure additions: =old_range.is_empty()=, =new_content= populated;
-- pure deletions: =new_range.is_empty()=, =old_content= populated;
-- in-place modifications: both ranges non-empty (adjacent additions and
-  deletions in the same locus collapse into a single =LineHunk= with both
-  sides populated).
+Walk both per-line tag arrays (old and new) in lockstep, gathering
+unclaimed delete/add runs into =LineHunk= entries.  =Unchanged= records
+pair across via the LCS and act as sync points; =Moved= records act as
+barriers, flushing the in-flight hunk before being skipped (a move
+splits the surrounding hunks rather than merging them across).
+Between two consecutive sync points or barriers, the accumulated
+deletions on one side and additions on the other form one =LineHunk=:
+
+- pure additions: =old_content= empty, =new_content= populated;
+- pure deletions: =new_content= empty, =old_content= populated;
+- in-place modifications: both sides populated.
 
 A =LineHunk= with both sides populated also has its level-3 =inner_word_diff=
 filled in.  Moved blocks become =MoveHunk= entries with their
@@ -681,10 +686,7 @@ current API shape:
       the other side. Closes the in-hunk boundary cases (closing =}=
       etc.) without grabbing LCS-anchored lines from outside imara's
       delete/add set.
-- [ ] Orphan-noise filter on fall-through: blank/non-representative
-      adds/dels that have a matching counterpart elsewhere are noise and
-      should be suppressed (separate concern from sliders).
-- [ ] Output assembly: group adjacent leftover deletion+addition runs into
+- [X] Output assembly: group adjacent leftover deletion+addition runs into
       a single =LineHunk= with both sides populated (modification grouping).
 - [ ] Minimum move-size filter (=min_move_lines=, default 2).
 - [ ] Level 2: =line_diff= emitting =Vec<LineHunk>= for the inside of a

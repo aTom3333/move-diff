@@ -5,15 +5,8 @@ use super::*;
 use crate::*;
 
 /// When two functions of distinct sizes swap, only the smaller is reported
-/// as a move.  The larger is the LCS anchor and must not appear in the
-/// output.
-///
-/// The blank line separating the two functions sits at very different file
-/// positions on each side (after the smaller function in old, after the
-/// larger function in new), so it surfaces as a blank-line deletion and a
-/// blank-line addition.  That's correct: move detection skips lone
-/// non-representative lines, and the base diff has no choice but to flag
-/// the position shift.
+/// as a move; the larger is the LCS anchor. The blank line between them
+/// shifts position and surfaces as one blank addition + one blank deletion.
 #[test]
 fn function_swap_reports_only_the_smaller_block() {
     let smaller = "\
@@ -167,14 +160,9 @@ def main():
     }
 }
 
-/// Three paragraphs of distinct lengths.  The shortest moves to the front.
-/// Only the shortest is reported as a move; the two longer paragraphs form
-/// the LCS anchor and stay out of the output.
-///
-/// The blank lines separating paragraphs shift position too: one pairs up
-/// across the LCS, but the other surfaces as a blank-line addition and a
-/// blank-line deletion (move detection skips lone non-representative
-/// lines).  That's correct behaviour.
+/// Three paragraphs of distinct lengths; the shortest moves to the front.
+/// Only the shortest is reported as a move. A blank separator shifts and
+/// surfaces as a blank addition + blank deletion.
 #[test]
 fn paragraph_reorder_in_prose_reports_only_smaller_block() {
     let para_a = "\
@@ -252,8 +240,9 @@ I would close my eyes between paragraphs and just breathe it in.";
     assert!(pick_mods(&result).is_empty());
 }
 
-/// A realistic refactor: one helper moves, one is removed, one is added,
-/// and a big anchor function stays unchanged.  Exact counts of each kind.
+/// One helper moves, one is removed, one is added; the anchor function
+/// stays unchanged. Removed and added helpers group into one
+/// modification since they sit between the same surrounding context.
 #[test]
 fn move_with_unrelated_addition_and_deletion() {
     let anchor = "\
@@ -292,13 +281,16 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
     let result = diff_with_moves(&old, &new);
 
     let mv = pick_moves(&result);
-    let adds = pick_additions(&result);
-    let dels = pick_deletions(&result);
+    let mods = pick_mods(&result);
 
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
-    assert_eq!(dels.len(), 1);
-    assert_eq!(adds.len(), 1);
-    assert!(pick_mods(&result).is_empty());
+    assert!(pick_additions(&result).is_empty());
+    assert!(pick_deletions(&result).is_empty());
+    assert_eq!(
+        mods.len(),
+        1,
+        "expected one grouped modification for the helper swap, got {result:#?}"
+    );
 
     assert!(
         mv[0]
@@ -307,13 +299,13 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
             .any(|l| l.contains("fn helper_format_currency"))
     );
     assert!(
-        dels[0]
+        mods[0]
             .old_content
             .iter()
             .any(|l| l.contains("fn helper_legacy_unused"))
     );
     assert!(
-        adds[0]
+        mods[0]
             .new_content
             .iter()
             .any(|l| l.contains("fn helper_format_percentage"))

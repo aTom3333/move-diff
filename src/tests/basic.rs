@@ -117,12 +117,8 @@ fn lookup_user_settings(user_id: UserId) -> Settings {
     }
 }
 
-/// An entirely rewritten function is NOT a move: the old and new content
-/// share no lines.  Imara emits one hunk covering both sides at the same
-/// locus, and the output-assembly phase groups it into a single modification
-/// `LineHunk` (same line count on both sides, pairs cleanly).  No
-/// `MoveHunk`, and old content does not leak into the new side or vice
-/// versa.
+/// An entirely rewritten function is reported as one modification, not
+/// as a move.
 #[test]
 fn full_rewrite_is_not_reported_as_move() {
     let old = "\

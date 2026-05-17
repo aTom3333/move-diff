@@ -1,7 +1,5 @@
-//! Modification grouping: when add+del happen at the same locus, the
-//! algorithm should emit one `LineHunk` with both sides populated, not a
-//! separate addition and deletion.  These tests target /desired/ behaviour
-//! and are expected to fail until grouping is implemented.
+//! Modification grouping: when an add and a del happen at the same
+//! place, the algorithm emits one `LineHunk` with both sides populated.
 
 use super::*;
 use crate::*;

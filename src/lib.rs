@@ -1,7 +1,5 @@
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
 
-use itertools::Itertools;
-
 pub mod render;
 
 // ---------------------------------------------------------------------------
@@ -199,7 +197,6 @@ fn normalise_line(line: &str, mode: WhitespaceMode) -> &str {
 /// pairs. Sliders run before move detection, so they only see
 /// [`Tag::Unchanged`] and [`Tag::Changed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `Moved` is reserved for the upcoming move-detection refactor.
 enum Tag {
     Unchanged,
     Changed,
@@ -217,16 +214,6 @@ enum Tag {
 #[derive(Clone, Copy, Debug)]
 struct TaggedLine<'a> {
     tag: Tag,
-    content: &'a str,
-}
-
-/// Sparse view of one side's [`Tag::Changed`] entries: a line's
-/// position in the source file paired with its content. Downstream of
-/// the slider phase (candidate enumeration, output assembly) finds
-/// this shape easier to work with than the dense [`TaggedLine`] array.
-#[derive(Clone, Copy, Debug)]
-struct IndexedLine<'a> {
-    file_idx: usize,
     content: &'a str,
 }
 
@@ -598,243 +585,243 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     apply_sliders(&mut tagged_new, &tagged_old);
     apply_sliders(&mut tagged_old, &tagged_new);
 
-    // Project the slid dense arrays to sparse `IndexedLine` vectors
-    // for the downstream pipeline (candidate enumeration, output
-    // assembly) which still consumes that shape.
-    let deleted: Vec<IndexedLine> = tagged_old
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.tag == Tag::Changed)
-        .map(|(idx, t)| IndexedLine {
-            file_idx: idx,
-            content: t.content,
-        })
-        .collect();
-    let added: Vec<IndexedLine> = tagged_new
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.tag == Tag::Changed)
-        .map(|(idx, t)| IndexedLine {
-            file_idx: idx,
-            content: t.content,
-        })
-        .collect();
-
-    // Content-to-position index over added lines.
-    let content_to_added_pos: HashMap<&str, Vec<usize>> = {
-        let mut map: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (added_idx, entry) in added.iter().enumerate() {
-            map.entry(entry.content).or_default().push(added_idx);
-        }
-        map
-    };
+    // Move detection works directly on the slid dense arrays. Build a
+    // content index of `tagged_new`'s `Tag::Changed` entries so each
+    // `tagged_old` position scans only candidate matches on the new
+    // side.
+    let content_to_new_pos = build_content_index(&tagged_new);
 
     let mut block_candidates =
-        enumerate_candidate_blocks(&deleted, &added, &content_to_added_pos, config);
+        enumerate_candidate_blocks(&tagged_old, &tagged_new, &content_to_new_pos, config);
     block_candidates.sort_by(|lhs, rhs| rhs.len.cmp(&lhs.len));
-
-    let mut deleted_used = vec![false; deleted.len()];
-    let mut added_used = vec![false; added.len()];
 
     let mut results: Vec<DiffEntry> = Vec::new();
 
+    // Greedy length-first acceptance. A candidate is accepted if all
+    // its lines are still `Tag::Changed` on both sides (i.e. not
+    // already claimed by a longer move). Accepted candidates flip
+    // their lines to `Tag::Moved` -- the marking is the state.
     for candidate in block_candidates.iter() {
-        let free = deleted_used[candidate.deleted_start..]
-            .iter()
-            .zip(added_used[candidate.added_start..].iter())
-            .take(candidate.len.into())
-            .all(|(du, au)| !du && !au);
+        let line_count: usize = candidate.len.into();
+        let old_range = candidate.old_start..candidate.old_start + line_count;
+        let new_range = candidate.new_start..candidate.new_start + line_count;
 
+        let free = old_range.clone().all(|i| tagged_old[i].tag == Tag::Changed)
+            && new_range.clone().all(|j| tagged_new[j].tag == Tag::Changed);
         if !free {
             continue;
         }
 
-        // Skip blocks with no representative line at all.
-        let has_representative = deleted[candidate.deleted_start..]
-            .iter()
-            .take(candidate.len.into())
-            .any(|entry| {
-                entry
-                    .content
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .count()
-                    >= config.min_alphanumeric
-            });
+        let has_representative = old_range.clone().any(|i| {
+            tagged_old[i]
+                .content
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .count()
+                >= config.min_alphanumeric
+        });
         if !has_representative {
             continue;
         }
 
-        // Mark lines used.
-        deleted_used[candidate.deleted_start..]
-            .iter_mut()
-            .zip(added_used[candidate.added_start..].iter_mut())
-            .take(candidate.len.into())
-            .for_each(|(du, au)| {
-                *du = true;
-                *au = true;
-            });
+        for i in old_range.clone() {
+            tagged_old[i].tag = Tag::Moved;
+        }
+        for j in new_range.clone() {
+            tagged_new[j].tag = Tag::Moved;
+        }
 
-        let old_line_idx = deleted[candidate.deleted_start].file_idx;
-        let new_line_idx = added[candidate.added_start].file_idx;
-        let line_count: usize = candidate.len.into();
-
-        let old_block: Vec<String> = old_lines_raw
+        let old_block: Vec<String> = old_lines_raw[old_range.clone()]
             .iter()
-            .skip(old_line_idx)
-            .take(line_count)
             .map(|s| s.to_string())
             .collect();
-        let new_block: Vec<String> = new_lines_raw
+        let new_block: Vec<String> = new_lines_raw[new_range.clone()]
             .iter()
-            .skip(new_line_idx)
-            .take(line_count)
             .map(|s| s.to_string())
             .collect();
 
         results.push(DiffEntry::Move(MoveHunk {
-            old_range: LineRange::new(old_line_idx + 1, old_line_idx + line_count + 1),
-            new_range: LineRange::new(new_line_idx + 1, new_line_idx + line_count + 1),
+            old_range: LineRange::new(old_range.start + 1, old_range.end + 1),
+            new_range: LineRange::new(new_range.start + 1, new_range.end + 1),
             old_lines: old_block,
             new_lines: new_block,
             inner_line_diff: Vec::new(),
         }));
     }
 
-    // Remaining unused deleted lines become deletion hunks, grouped by
-    // file-line consecutiveness.  Filter MUST come before enumerate so
-    // that `idx` counts only unused entries; otherwise the chunk_by key
-    // collapses non-adjacent file lines into a single hunk.
-    for chunk in deleted
-        .iter()
-        .zip(deleted_used.iter())
-        .filter(|(_, used)| !**used)
-        .map(|(entry, _)| entry)
-        .enumerate()
-        .chunk_by(|(idx, entry)| entry.file_idx as isize - *idx as isize)
-        .into_iter()
-        .map(|(_, group)| group.collect::<Vec<_>>())
-    {
-        let start_idx = chunk.first().unwrap().1.file_idx;
-        let end_idx = chunk.last().unwrap().1.file_idx + 1;
-        let lines: Vec<String> = chunk
-            .iter()
-            .map(|(_, entry)| old_lines_raw[entry.file_idx].to_string())
-            .collect();
-        // new_range is the placeholder (0..0): the current algorithm does
-        // not compute the insertion point for a pure deletion.
-        results.push(DiffEntry::Hunk(LineHunk {
-            old_range: LineRange::new(start_idx + 1, end_idx + 1),
-            new_range: LineRange::new(0, 0),
-            old_content: lines,
-            new_content: Vec::new(),
-            inner_word_diff: Vec::new(),
-        }));
-    }
+    // Output assembly: walk both `tagged_old` and `tagged_new` in
+    // lockstep, gathering runs of `Tag::Changed` lines on each side
+    // into hunks. `Tag::Unchanged` lines pair via the LCS and act as
+    // sync points; `Tag::Moved` lines act as barriers (the accumulated
+    // hunk flushes before we skip past them, so a move splits the
+    // surrounding hunks rather than merging them across).
+    let mut i = 0;
+    let mut j = 0;
+    let mut del_indices: Vec<usize> = Vec::new();
+    let mut add_indices: Vec<usize> = Vec::new();
 
-    // Remaining unused added lines become addition hunks.  Same shape as
-    // the deleted side above.
-    for chunk in added
-        .iter()
-        .zip(added_used.iter())
-        .filter(|(_, used)| !**used)
-        .map(|(entry, _)| entry)
-        .enumerate()
-        .chunk_by(|(idx, entry)| entry.file_idx as isize - *idx as isize)
-        .into_iter()
-        .map(|(_, group)| group.collect::<Vec<_>>())
-    {
-        let start_idx = chunk.first().unwrap().1.file_idx;
-        let end_idx = chunk.last().unwrap().1.file_idx + 1;
-        let lines: Vec<String> = chunk
-            .iter()
-            .map(|(_, entry)| new_lines_raw[entry.file_idx].to_string())
-            .collect();
-        results.push(DiffEntry::Hunk(LineHunk {
-            old_range: LineRange::new(0, 0),
-            new_range: LineRange::new(start_idx + 1, end_idx + 1),
-            old_content: Vec::new(),
-            new_content: lines,
-            inner_word_diff: Vec::new(),
-        }));
+    loop {
+        let old_tag = tagged_old.get(i).map(|old| old.tag);
+        let new_tag = tagged_new.get(j).map(|new| new.tag);
+
+        if old_tag == Some(Tag::Moved) || new_tag == Some(Tag::Moved) {
+            emit_pending_hunk(
+                &mut del_indices,
+                &mut add_indices,
+                &old_lines_raw,
+                &new_lines_raw,
+                &mut results,
+            );
+            while i < tagged_old.len() && tagged_old[i].tag == Tag::Moved {
+                i += 1;
+            }
+            while j < tagged_new.len() && tagged_new[j].tag == Tag::Moved {
+                j += 1;
+            }
+            continue;
+        }
+
+        if old_tag == Some(Tag::Changed) {
+            del_indices.push(i);
+            i += 1;
+            continue;
+        }
+        if new_tag == Some(Tag::Changed) {
+            add_indices.push(j);
+            j += 1;
+            continue;
+        }
+
+        // Both sides are `Tag::Unchanged` (or both exhausted). This
+        // is a sync point: any accumulated changes form one hunk
+        // here. When both sides are exhausted, the final emit
+        // happens and the loop terminates.
+        emit_pending_hunk(
+            &mut del_indices,
+            &mut add_indices,
+            &old_lines_raw,
+            &new_lines_raw,
+            &mut results,
+        );
+        if old_tag.is_none() && new_tag.is_none() {
+            break;
+        }
+        if i < tagged_old.len() {
+            i += 1;
+        }
+        if j < tagged_new.len() {
+            j += 1;
+        }
     }
 
     results
 }
 
+/// If `del_indices` or `add_indices` is non-empty, emit a `LineHunk`
+/// gathering those source lines and clear both buffers.
+fn emit_pending_hunk(
+    del_indices: &mut Vec<usize>,
+    add_indices: &mut Vec<usize>,
+    old_lines_raw: &[&str],
+    new_lines_raw: &[&str],
+    results: &mut Vec<DiffEntry>,
+) {
+    if del_indices.is_empty() && add_indices.is_empty() {
+        return;
+    }
+    let old_range = match (del_indices.first(), del_indices.last()) {
+        (Some(&first), Some(&last)) => LineRange::new(first + 1, last + 2),
+        _ => LineRange::new(0, 0),
+    };
+    let new_range = match (add_indices.first(), add_indices.last()) {
+        (Some(&first), Some(&last)) => LineRange::new(first + 1, last + 2),
+        _ => LineRange::new(0, 0),
+    };
+    let old_content: Vec<String> = del_indices
+        .iter()
+        .map(|&i| old_lines_raw[i].to_string())
+        .collect();
+    let new_content: Vec<String> = add_indices
+        .iter()
+        .map(|&j| new_lines_raw[j].to_string())
+        .collect();
+    results.push(DiffEntry::Hunk(LineHunk {
+        old_range,
+        new_range,
+        old_content,
+        new_content,
+        inner_word_diff: Vec::new(),
+    }));
+    del_indices.clear();
+    add_indices.clear();
+}
+
 // ---------------------------------------------------------------------------
-// Internal: candidate enumeration (unchanged from the original algorithm)
+// Internal: candidate enumeration
 // ---------------------------------------------------------------------------
 
 struct CandidateBlock {
-    deleted_start: usize,
-    added_start: usize,
+    old_start: usize,
+    new_start: usize,
     len: NonZeroUsize,
 }
 
-/// Extend a candidate block forward as long as normalised lines match and
-/// file line numbers remain consecutive on both sides.
+/// Extend a candidate block forward as long as both sides remain
+/// `Tag::Changed` with matching content. Stops at the first position
+/// where either side is no longer `Tag::Changed` or contents diverge.
 fn compute_candidate_block(
-    deleted: &[IndexedLine],
-    added: &[IndexedLine],
-    deleted_start: usize,
-    added_start: usize,
-    _config: &MoveConfig,
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    old_start: usize,
+    new_start: usize,
 ) -> Option<CandidateBlock> {
-    let len = deleted[deleted_start..]
-        .iter()
-        .zip(added[added_start..].iter())
-        .scan(None::<(usize, usize)>, |prev, (del, add)| {
-            let is_match = del.content == add.content
-                && prev.map_or(true, |(pd, pa)| {
-                    del.file_idx == pd + 1 && add.file_idx == pa + 1
-                });
-            *prev = Some((del.file_idx, add.file_idx));
-            Some(is_match)
-        })
-        .take_while(|&m| m)
-        .count();
-
+    let mut len = 0;
+    while old_start + len < tagged_old.len()
+        && new_start + len < tagged_new.len()
+        && tagged_old[old_start + len].tag == Tag::Changed
+        && tagged_new[new_start + len].tag == Tag::Changed
+        && tagged_old[old_start + len].content == tagged_new[new_start + len].content
+    {
+        len += 1;
+    }
     NonZeroUsize::new(len).map(|len| CandidateBlock {
-        deleted_start,
-        added_start,
+        old_start,
+        new_start,
         len,
     })
 }
 
-/// Build the list of candidate move blocks.  Only genuine block starts are
-/// emitted (positions whose predecessor on both sides did not also match).
+/// Build the list of candidate move blocks. Only genuine block starts
+/// are emitted: positions whose immediate predecessor on both sides
+/// also matched are skipped, since they would just produce shorter
+/// suffixes of a candidate already found.
 fn enumerate_candidate_blocks<'a>(
-    deleted: &[IndexedLine<'a>],
-    added: &[IndexedLine<'a>],
-    content_to_added_pos: &HashMap<&'a str, Vec<usize>>,
-    config: &MoveConfig,
+    tagged_old: &[TaggedLine<'a>],
+    tagged_new: &[TaggedLine<'a>],
+    content_to_new_pos: &HashMap<&'a str, Vec<usize>>,
+    _config: &MoveConfig,
 ) -> Vec<CandidateBlock> {
     let mut candidates = Vec::new();
-
-    for (deleted_idx, del_entry) in deleted.iter().enumerate() {
-        let Some(matching) = content_to_added_pos.get(del_entry.content) else {
+    for (i, t_old) in tagged_old.iter().enumerate() {
+        if t_old.tag != Tag::Changed {
+            continue;
+        }
+        let Some(matching) = content_to_new_pos.get(t_old.content) else {
             continue;
         };
-        for &added_idx in matching {
-            let is_interior = deleted_idx > 0 && added_idx > 0 && {
-                let prev_del = &deleted[deleted_idx - 1];
-                let prev_add = &added[added_idx - 1];
-                let curr_add = &added[added_idx];
-                prev_del.content == prev_add.content
-                    && del_entry.file_idx == prev_del.file_idx + 1
-                    && curr_add.file_idx == prev_add.file_idx + 1
-            };
+        for &j in matching {
+            let is_interior = i > 0
+                && j > 0
+                && tagged_old[i - 1].tag == Tag::Changed
+                && tagged_new[j - 1].tag == Tag::Changed
+                && tagged_old[i - 1].content == tagged_new[j - 1].content;
             if !is_interior {
-                if let Some(c) =
-                    compute_candidate_block(deleted, added, deleted_idx, added_idx, config)
-                {
+                if let Some(c) = compute_candidate_block(tagged_old, tagged_new, i, j) {
                     candidates.push(c);
                 }
             }
         }
     }
-
     candidates
 }
 

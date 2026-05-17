@@ -71,9 +71,7 @@ pub fn pick_deletions(entries: &[DiffEntry]) -> Vec<&LineHunk> {
 }
 
 /// Hunks with BOTH old_content and new_content populated: in-place
-/// modifications, the algorithm's grouping of an add+del at the same locus.
-/// The current algorithm does not produce these yet; the helper exists so
-/// tests can assert the desired behaviour.
+/// modifications.
 pub fn pick_mods(entries: &[DiffEntry]) -> Vec<&LineHunk> {
     pick_hunks(entries)
         .into_iter()
