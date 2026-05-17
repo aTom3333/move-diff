@@ -348,18 +348,36 @@ fn try_apply_slides_pass<'a>(
 ) -> bool {
     let mut any_applied = false;
     for hunk in find_hunks(subject) {
-        let baseline =
-            longest_consecutive_match(&subject[hunk.start..=hunk.end], other, other_by_content);
+        // Track the current per-hunk metric across slides on this hunk
+        // so we don't recompute the baseline every iteration. A
+        // successful slide's trial metric becomes the new baseline.
+        let mut current_metric = longest_consecutive_match(
+            &subject[hunk.start..=hunk.end],
+            other,
+            other_by_content,
+        );
+        // For each direction, keep sliding until that direction stops
+        // improving. Multi-line slide chains saturate in their own
+        // direction; we only switch to the other direction once the
+        // first is exhausted. The strict-improvement guard (the metric
+        // is bounded by `min(L, O)`) guarantees each inner loop
+        // terminates without an explicit cap.
         for direction in [SlideDir::Down, SlideDir::Up] {
-            let Some(trial) = try_slide(subject, hunk, direction, source_lines, mode) else {
-                continue;
-            };
-            if longest_consecutive_match(&trial[hunk.start..=hunk.end], other, other_by_content)
-                > baseline
-            {
+            loop {
+                let Some(trial) = try_slide(subject, hunk, direction, source_lines, mode) else {
+                    break;
+                };
+                let trial_metric = longest_consecutive_match(
+                    &trial[hunk.start..=hunk.end],
+                    other,
+                    other_by_content,
+                );
+                if trial_metric <= current_metric {
+                    break;
+                }
                 *subject = trial;
+                current_metric = trial_metric;
                 any_applied = true;
-                break; // move on to the next hunk after applying this one
             }
         }
     }
@@ -388,13 +406,14 @@ fn apply_sliders<'a>(
         other_by_content.entry(entry.content).or_default().push(idx);
     }
 
-    // Each pass visits every hunk and applies its best slide if any
-    // strictly improves. The cap bounds the number of TIMES we revisit
-    // hunks (because a slide on one hunk could open a new opportunity
-    // for another), not the total slide count -- a file with 100 moved
-    // hunks gets all 100 slides applied in the first pass. In practice
-    // the loop exits after 1-2 passes; the cap is here purely to bound
-    // the worst case on adversarial inputs.
+    // Each pass visits every hunk and fully slides it until no further
+    // slide improves the per-hunk metric (multi-line slide chains are
+    // handled by the inner loop in `try_apply_slides_pass`). The outer
+    // cap exists only because slides on one hunk can occasionally merge
+    // it with an adjacent hunk in the file-index sense, which exposes
+    // the merged hunk for further sliding on the NEXT pass when
+    // `find_hunks` is recomputed. In practice this triggers a single
+    // additional pass at most; the cap is defensive.
     const MAX_SLIDER_PASSES: usize = 8;
     for _ in 0..MAX_SLIDER_PASSES {
         if !try_apply_slides_pass(subject, other, &other_by_content, source_lines, mode) {
