@@ -205,8 +205,15 @@ enum Tag {
 
 /// One source line with its current classification. The slider phase
 /// works on a /dense/ array (one [`TaggedLine`] per source line, in
-/// file order). `content` is the move-mode-normalised form (a slice
-/// of the original input).
+/// file order). Each line carries two normalised forms:
+/// `base_content` is normalised under the base diff's whitespace mode
+/// and matches the equivalence relation imara used; `move_content`
+/// is normalised under the move-detection whitespace mode (at least
+/// as lenient as the base mode). The slider's boundary check uses
+/// `base_content` -- a slide is only legal between records that
+/// imara would have considered interchangeable -- while the slider's
+/// per-hunk metric and move-detection candidate enumeration use
+/// `move_content`.
 ///
 /// Sliding redistributes [`Tag`]s within an array while preserving the
 /// cardinality of [`Tag::Changed`] on that side. See
@@ -214,7 +221,8 @@ enum Tag {
 #[derive(Clone, Copy, Debug)]
 struct TaggedLine<'a> {
     tag: Tag,
-    content: &'a str,
+    base_content: &'a str,
+    move_content: &'a str,
 }
 
 /// Slider direction.
@@ -256,7 +264,7 @@ fn longest_consecutive_match(
 ) -> usize {
     let mut best = 0;
     for i in hunk.start..hunk.end {
-        let Some(candidates) = other_by_content.get(subject[i].content) else {
+        let Some(candidates) = other_by_content.get(subject[i].move_content) else {
             continue;
         };
         for &j in candidates {
@@ -264,7 +272,7 @@ fn longest_consecutive_match(
             while i + k < hunk.end
                 && j + k < other.len()
                 && other[j + k].tag == Tag::Changed
-                && subject[i + k].content == other[j + k].content
+                && subject[i + k].move_content == other[j + k].move_content
             {
                 k += 1;
             }
@@ -286,7 +294,7 @@ fn propose_slide(subject: &[TaggedLine], hunk: Hunk, direction: SlideDir) -> Opt
             if hunk.end >= subject.len() || subject[hunk.end].tag != Tag::Unchanged {
                 return None;
             }
-            if subject[hunk.start].content != subject[hunk.end].content {
+            if subject[hunk.start].base_content != subject[hunk.end].base_content {
                 return None;
             }
         }
@@ -294,7 +302,7 @@ fn propose_slide(subject: &[TaggedLine], hunk: Hunk, direction: SlideDir) -> Opt
             if hunk.start == 0 || subject[hunk.start - 1].tag != Tag::Unchanged {
                 return None;
             }
-            if subject[hunk.start - 1].content != subject[hunk.end - 1].content {
+            if subject[hunk.start - 1].base_content != subject[hunk.end - 1].base_content {
                 return None;
             }
         }
@@ -344,13 +352,14 @@ fn apply_slide(subject: &mut [TaggedLine], op: &SlideOp) {
     }
 }
 
-/// Build a content index: map each line's content to the positions in
-/// `subject` where a [`Tag::Changed`] entry has that content.
+/// Build a content index over `subject`'s [`Tag::Changed`] entries,
+/// keyed by `move_content`. Used by the slider metric and move-
+/// detection candidate enumeration.
 fn build_content_index<'a>(subject: &[TaggedLine<'a>]) -> HashMap<&'a str, Vec<usize>> {
     let mut idx: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, t) in subject.iter().enumerate() {
         if t.tag == Tag::Changed {
-            idx.entry(t.content).or_default().push(i);
+            idx.entry(t.move_content).or_default().push(i);
         }
     }
     idx
@@ -542,14 +551,15 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     let old_lines_raw: Vec<&str> = old.lines().collect();
     let new_lines_raw: Vec<&str> = new.lines().collect();
 
-    // Move-detection normalisation. Move detection normalises at least
-    // as leniently as the base diff.
+    let base_mode = config.base_whitespace;
     let move_mode = config.effective_move_whitespace();
 
     // Dense per-line classification for the slider phase. One
     // `TaggedLine` per source line on each side: `Tag::Changed` for
     // lines imara classified as delete/add, `Tag::Unchanged` for LCS-
-    // kept lines. Sliders mutate these arrays in place.
+    // kept lines. Each line carries both normalisations: `base_content`
+    // for the slider boundary check (imara's equivalence relation) and
+    // `move_content` for move detection.
     let tag_for = |is_changed: bool| {
         if is_changed {
             Tag::Changed
@@ -562,7 +572,8 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         .enumerate()
         .map(|(idx, line)| TaggedLine {
             tag: tag_for(diff.is_removed(idx as u32)),
-            content: normalise_line(line, move_mode),
+            base_content: normalise_line(line, base_mode),
+            move_content: normalise_line(line, move_mode),
         })
         .collect();
     let mut tagged_new: Vec<TaggedLine> = new_lines_raw
@@ -570,7 +581,8 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         .enumerate()
         .map(|(idx, line)| TaggedLine {
             tag: tag_for(diff.is_added(idx as u32)),
-            content: normalise_line(line, move_mode),
+            base_content: normalise_line(line, base_mode),
+            move_content: normalise_line(line, move_mode),
         })
         .collect();
 
@@ -614,7 +626,7 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
 
         let has_representative = old_range.clone().any(|i| {
             tagged_old[i]
-                .content
+                .move_content
                 .chars()
                 .filter(|c| c.is_alphanumeric())
                 .count()
@@ -780,7 +792,7 @@ fn compute_candidate_block(
         && new_start + len < tagged_new.len()
         && tagged_old[old_start + len].tag == Tag::Changed
         && tagged_new[new_start + len].tag == Tag::Changed
-        && tagged_old[old_start + len].content == tagged_new[new_start + len].content
+        && tagged_old[old_start + len].move_content == tagged_new[new_start + len].move_content
     {
         len += 1;
     }
@@ -806,7 +818,7 @@ fn enumerate_candidate_blocks<'a>(
         if t_old.tag != Tag::Changed {
             continue;
         }
-        let Some(matching) = content_to_new_pos.get(t_old.content) else {
+        let Some(matching) = content_to_new_pos.get(t_old.move_content) else {
             continue;
         };
         for &j in matching {
@@ -814,7 +826,7 @@ fn enumerate_candidate_blocks<'a>(
                 && j > 0
                 && tagged_old[i - 1].tag == Tag::Changed
                 && tagged_new[j - 1].tag == Tag::Changed
-                && tagged_old[i - 1].content == tagged_new[j - 1].content;
+                && tagged_old[i - 1].move_content == tagged_new[j - 1].move_content;
             if !is_interior {
                 if let Some(c) = compute_candidate_block(tagged_old, tagged_new, i, j) {
                     candidates.push(c);

@@ -306,6 +306,15 @@ Sliders can and do grab LCS-kept lines -- that is the trade. What is
 preserved is content equivalence at the boundary, not a prohibition on
 touching LCS lines.
 
+The boundary equivalence is the *base* diff's equality relation
+(=base_whitespace=), not the move-detection one. Sliding can only swap
+records that imara already considered interchangeable; using a more
+lenient comparison here would let the slider redistribute lines that
+imara's LCS does not actually consider equal, corrupting the
+classification. The move-detection whitespace mode applies only to
+the per-hunk benefit metric (and to candidate enumeration in the
+later move-detection phase), not to the slider's legality check.
+
 **Considered alternative: post-pairing sliders.** Instead of sliding
 each hunk against the union of the other side's content, first pair
 each delete-hunk with its best-matching add-hunk (by content overlap),
