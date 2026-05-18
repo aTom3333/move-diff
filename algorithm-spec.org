@@ -418,13 +418,66 @@ diff sizes we currently target this is fine; a shingle-based inverted
 index would scale better and is the planned future replacement when
 running over whole commits or commit ranges.
 
+*** Merge candidates (modified moves with gaps)
+
+**Why this exists.** The initial-candidates pass produces a tight
+contiguous-anchor block for each maximal run of lines that score
+above =min_similarity= pairwise. That is fine for clean moves where
+every line of the block has a counterpart, but it splits real-world
+moves apart. A relocated function whose docstring was removed in the
+same commit becomes several small candidates: the signature, the
+body before the docstring, the body after it, and so on, each with a
+gap of unanchored lines (the dropped docstring) sitting between
+them. Surfacing those as separate moves forces the reviewer to
+mentally re-glue them and risks them missing that the gap is part
+of the same relocation -- exactly the perception failure the design
+intent warns against (a deletion and an addition of nearly the same
+content read as "this was deleted" + "this was added" rather than
+"this region moved with changes inside it").
+
+The merge pass exists to surface those as one move with =Tag::Moved=
+covering both the anchor lines and the unanchored interior. The
+inner add/delete/modify structure is then a level-2 concern, shown
+inside the move via =MoveHunk.inner_line_diff= (see [[* Level 2 --
+line-wise diff inside a moved block]]). Importantly this lets a
+moved block have /different/ line counts on each side: a 100-line
+function with a 30-line docstring removal becomes a single
+=MoveHunk= with =old_lines.len() == 100= and =new_lines.len() == 70=.
+
+**How.** The merge pass clusters candidates into larger blocks. Higher-quality
+candidates (more anchors first, then higher =similarity_sum=) lead
+each cluster; the leader iteratively absorbs any non-overlapping
+candidate it can merge with, in either direction. Two candidates can
+merge into one larger block when:
+
+- Forward order on both sides on whichever orientation is being
+  tried (=A.old_end ≤ B.old_start= and =A.new_end ≤ B.new_start=).
+- The in-between lines on both sides are entirely =Tag::Changed= --
+  no =Unchanged= sealing the gap, no =Moved= already claimed.
+- Anchor density of the merged block reaches
+  =min_block_anchor_ratio=, defined as
+  =2 · merged_anchor_count / (merged_old_span + merged_new_span)=.
+  Range [0, 1]; 1.0 is "every line in the merged block on either
+  side is an anchor", lower values allow more gaps.
+
+Each cluster's leader keeps growing for as long as another sweep
+finds at least one new candidate to absorb; non-adjacent merges are
+the point of this -- e.g. given three candidates A, B, C where B
+and C overlap each other but A and C don't, the leader (whichever
+of A/B/C is largest) can pull in whichever of the other two it can
+merge with, and the third becomes its own (likely losing) cluster.
+
+A merged block's old and new spans can /differ/ in length: the
+moved-block boundaries on each side are simply the first and last
+anchor positions on that side, regardless of how many unanchored
+lines sit between them.
+
 *** Greedy candidate selection
-Sort candidate blocks by length (longest first), with =similarity_sum=
-as tiebreaker (among equal-length blocks, the one closer to identical
-wins).  Walk the list and accept each block whose lines have not
-already been claimed by a previously-accepted block; mark its lines as
-=Tag::Moved=.  Greedy by size is a deliberate choice: it matches =git
-diff --color-moved= behaviour and keeps the algorithm fast.
+Sort the merged candidate blocks by =anchor_count= (highest first),
+with =similarity_sum= as tiebreaker.  Walk the list and accept each
+block whose lines have not already been claimed by a
+previously-accepted block; mark its lines as =Tag::Moved= on both
+sides.
 
 *** Representative-line filter
 Discard candidate blocks that contain /no representative line/.  A line is
@@ -526,6 +579,13 @@ struct MoveConfig {
     /// [0.0, 1.0].  1.0 = strict equality; lower values allow
     /// slightly-edited lines to still pair.  Default: 0.5.
     min_similarity: f32,
+
+    /// Anchor density required to merge two adjacent candidate blocks
+    /// into one larger block during the merge pass. Computed as
+    /// =2 * merged_anchor_count / (merged_old_span + merged_new_span)=.
+    /// Range [0.0, 1.0]; 1.0 means every line on either side must be
+    /// an anchor. Default: 0.5.
+    min_block_anchor_ratio: f32,
 }
 #+END_SRC
 

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZeroUsize, ops::Range};
+use std::{collections::HashMap, ops::Range};
 
 pub mod render;
 
@@ -155,6 +155,14 @@ pub struct MoveConfig {
     /// slightly edited during the move to still pair.
     pub min_similarity: f32,
 
+    /// Anchor density required to merge two adjacent candidate blocks
+    /// into one larger block during the merge pass. Computed as
+    /// `2 * total_anchors / (merged_old_span + merged_new_span)`.
+    /// Range [0.0, 1.0]; 1.0 means every line of the merged block on
+    /// either side must be an anchor. Lower values allow more
+    /// unanchored lines (additions/deletions inside the moved block).
+    pub min_block_anchor_ratio: f32,
+
     /// Whitespace lenience used by the base line diff.
     pub base_whitespace: WhitespaceMode,
 
@@ -173,6 +181,7 @@ impl Default for MoveConfig {
             min_alphanumeric: 3,
             min_move_lines: 3,
             min_similarity: 0.5,
+            min_block_anchor_ratio: 0.5,
             // CRLF/LF transparent at the base level -- almost always what a
             // reviewer wants.
             base_whitespace: WhitespaceMode::IgnoreLineEndings,
@@ -664,14 +673,18 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     apply_sliders(&mut tagged_old, &tagged_new);
 
     // Move detection works directly on the slid dense arrays.
-    // Brute-force enumeration: every `Tag::Changed` pair is scored
-    // by `line_similarity`; pairs above `min_similarity` start a
-    // candidate. Sort longest first, with the per-block similarity
-    // sum as tiebreaker (among equal-length blocks, the one closer
-    // to identical wins).
-    let mut block_candidates = enumerate_candidate_blocks(&tagged_old, &tagged_new, config);
+    // Brute-force enumeration produces tight candidate blocks where
+    // every line on each side is an anchor. The merge pass then walks
+    // adjacent candidates and joins them into larger blocks when the
+    // anchor density across the merged region clears
+    // `min_block_anchor_ratio` -- this is how a relocated function
+    // with internal additions/deletions surfaces as one move with
+    // gaps rather than several small contiguous moves.
+    let initial_candidates = enumerate_candidate_blocks(&tagged_old, &tagged_new, config);
+    let mut block_candidates =
+        merge_candidates(initial_candidates, &tagged_old, &tagged_new, config);
     block_candidates.sort_by(|lhs, rhs| {
-        rhs.len.cmp(&lhs.len).then_with(|| {
+        rhs.anchor_count.cmp(&lhs.anchor_count).then_with(|| {
             rhs.similarity_sum
                 .partial_cmp(&lhs.similarity_sum)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -680,14 +693,14 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
 
     let mut results: Vec<DiffEntry> = Vec::new();
 
-    // Greedy length-first acceptance. A candidate is accepted if all
-    // its lines are still `Tag::Changed` on both sides (i.e. not
-    // already claimed by a longer move). Accepted candidates flip
-    // their lines to `Tag::Moved` -- the marking is the state.
+    // Greedy acceptance. A candidate is accepted if every line in
+    // both its old and new ranges is still `Tag::Changed` (not yet
+    // claimed by a higher-priority move). Accepted candidates flip
+    // their lines to `Tag::Moved` on both sides; the ranges can
+    // differ in length when the candidate is a merged block.
     for candidate in block_candidates.iter() {
-        let line_count: usize = candidate.len.into();
-        let old_range = candidate.old_start..candidate.old_start + line_count;
-        let new_range = candidate.new_start..candidate.new_start + line_count;
+        let old_range = candidate.old_start..candidate.old_end;
+        let new_range = candidate.new_start..candidate.new_end;
 
         let free = old_range.clone().all(|i| tagged_old[i].tag == Tag::Changed)
             && new_range.clone().all(|j| tagged_new[j].tag == Tag::Changed);
@@ -831,14 +844,19 @@ fn emit_pending_hunk(
 // Internal: candidate enumeration
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct CandidateBlock {
     old_start: usize,
+    old_end: usize, // exclusive
     new_start: usize,
-    len: NonZeroUsize,
-    /// Sum of per-line similarities across the block. Used as a
-    /// secondary sort key after length so a longer block always wins,
-    /// but among equal-length blocks the closer-to-identical one is
-    /// preferred.
+    new_end: usize, // exclusive
+    /// Number of anchor pairs in the block (lines that scored
+    /// `>= min_similarity` against their counterpart). For initial
+    /// candidates this equals `old_end - old_start` and
+    /// `new_end - new_start`. After merging, those spans can exceed
+    /// `anchor_count` (extra unanchored lines on either side).
+    anchor_count: usize,
+    /// Sum of per-line similarities across the anchor pairs.
     similarity_sum: f32,
 }
 
@@ -920,12 +938,132 @@ fn compute_candidate_block(
     if !has_representative {
         return None;
     }
-    NonZeroUsize::new(len).map(|len| CandidateBlock {
+    if len == 0 {
+        return None;
+    }
+    Some(CandidateBlock {
         old_start,
+        old_end: old_start + len,
         new_start,
-        len,
+        new_end: new_start + len,
+        anchor_count: len,
         similarity_sum,
     })
+}
+
+/// Whether two candidates can be merged into one. Conditions: forward
+/// order on both sides, no overlap, in-between lines on both sides are
+/// only `Tag::Changed` (no `Unchanged` or already-claimed `Moved`),
+/// and the merged anchor density reaches `min_block_anchor_ratio`.
+fn can_merge(
+    a: &CandidateBlock,
+    b: &CandidateBlock,
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    config: &MoveConfig,
+) -> bool {
+    if a.old_end > b.old_start || a.new_end > b.new_start {
+        return false;
+    }
+    if !(a.old_end..b.old_start).all(|i| tagged_old[i].tag == Tag::Changed) {
+        return false;
+    }
+    if !(a.new_end..b.new_start).all(|j| tagged_new[j].tag == Tag::Changed) {
+        return false;
+    }
+    let merged_anchors = a.anchor_count + b.anchor_count;
+    let merged_old_span = b.old_end - a.old_start;
+    let merged_new_span = b.new_end - a.new_start;
+    let ratio = (2.0 * merged_anchors as f32) / (merged_old_span + merged_new_span) as f32;
+    ratio >= config.min_block_anchor_ratio
+}
+
+/// Try to merge `a` and `b` in whichever direction respects forward
+/// order on both sides. Returns the merged block if either direction
+/// is legal under `can_merge`; otherwise `None`. The two candidates
+/// don't have to be adjacent in any sort order.
+fn try_merge_either(
+    a: &CandidateBlock,
+    b: &CandidateBlock,
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    config: &MoveConfig,
+) -> Option<CandidateBlock> {
+    if can_merge(a, b, tagged_old, tagged_new, config) {
+        return Some(merge_block_pair(*a, *b));
+    }
+    if can_merge(b, a, tagged_old, tagged_new, config) {
+        return Some(merge_block_pair(*b, *a));
+    }
+    None
+}
+
+fn merge_block_pair(a: CandidateBlock, b: CandidateBlock) -> CandidateBlock {
+    CandidateBlock {
+        old_start: a.old_start,
+        old_end: b.old_end,
+        new_start: a.new_start,
+        new_end: b.new_end,
+        anchor_count: a.anchor_count + b.anchor_count,
+        similarity_sum: a.similarity_sum + b.similarity_sum,
+    }
+}
+
+/// Cluster candidates into larger blocks via non-adjacent merging.
+/// Higher-quality candidates lead each cluster; the leader iteratively
+/// absorbs any non-overlapping candidate it can merge with (in either
+/// direction). A candidate that overlaps the leader and so can never
+/// merge with it stays unabsorbed and will start (or join) its own
+/// cluster later. The pass runs until no more growth happens for the
+/// current leader.
+fn merge_candidates(
+    candidates: Vec<CandidateBlock>,
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    config: &MoveConfig,
+) -> Vec<CandidateBlock> {
+    let mut sorted = candidates;
+    sorted.sort_by(|a, b| {
+        b.anchor_count.cmp(&a.anchor_count).then_with(|| {
+            b.similarity_sum
+                .partial_cmp(&a.similarity_sum)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let mut absorbed = vec![false; sorted.len()];
+    let mut output = Vec::new();
+
+    for i in 0..sorted.len() {
+        if absorbed[i] {
+            continue;
+        }
+        absorbed[i] = true;
+        let mut current = sorted[i];
+
+        loop {
+            let mut grew = false;
+            for j in 0..sorted.len() {
+                if absorbed[j] {
+                    continue;
+                }
+                if let Some(merged) =
+                    try_merge_either(&current, &sorted[j], tagged_old, tagged_new, config)
+                {
+                    current = merged;
+                    absorbed[j] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        output.push(current);
+    }
+
+    output
 }
 
 /// Build the list of candidate move blocks by checking every
