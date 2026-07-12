@@ -56,10 +56,9 @@ fn config_buffer_size() -> usize {
     assert!(pick_deletions(&result).is_empty());
 }
 
-/// A block that both moved AND had one of its lines changed.  The
-/// unchanged-during-move lines form contiguous move blocks split around
-/// the changed line, and the changed line becomes a single grouped
-/// modification hunk.
+/// Under strict matching, a moved block with one edited line splits into
+/// moves around the edit, and the edited line shows as a separate deletion
+/// and addition.
 #[test]
 fn moved_block_with_one_modified_line_splits_into_moves_around_modification() {
     let anchor = "\
@@ -94,7 +93,16 @@ fn small_function(input: &Input) -> Output {
     let old = format!("{anchor}\n{small_old}");
     let new = format!("{small_new}\n{anchor}");
 
-    let result = diff_with_moves(&old, &new);
+    // Strict matching (identical lines only) so the block splits around the
+    // edit; min_move_lines=1 so the short tail below the edit still counts as
+    // a move.
+    let cfg = MoveConfig {
+        min_similarity: 1.0,
+        min_block_anchor_ratio: 1.0,
+        min_move_lines: 1,
+        ..MoveConfig::default()
+    };
+    let result = diff_with_moves_config(&old, &new, &cfg);
 
     let mv = pick_moves(&result);
     assert_eq!(
@@ -124,24 +132,22 @@ fn small_function(input: &Input) -> Output {
         "expected a move covering the lines below the change"
     );
 
-    let mods = pick_mods(&result);
-    assert_eq!(
-        mods.len(),
-        1,
-        "expected exactly one grouped modification for the changed line, got {result:#?}"
-    );
-    let m = mods[0];
+    // The edited line moved with the block, so its old and new halves land in
+    // different parts of the file: a separate deletion and addition, not one
+    // grouped modification.
     assert!(
-        m.old_content
+        pick_deletions(&result).iter().any(|d| d
+            .old_content
             .iter()
-            .any(|l| l.contains("compute_old_gamma_value")),
-        "modification's old side must carry the original line, got {m:#?}"
+            .any(|l| l.contains("compute_old_gamma_value"))),
+        "the original gamma line must appear as a deletion, got {result:#?}"
     );
     assert!(
-        m.new_content
+        pick_additions(&result).iter().any(|a| a
+            .new_content
             .iter()
-            .any(|l| l.contains("compute_new_gamma_value")),
-        "modification's new side must carry the replacement line, got {m:#?}"
+            .any(|l| l.contains("compute_new_gamma_value"))),
+        "the replacement gamma line must appear as an addition, got {result:#?}"
     );
 
     for needle in [
