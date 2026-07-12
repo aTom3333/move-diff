@@ -170,7 +170,7 @@ pub struct MoveConfig {
     /// Must be at least as lenient as `base_whitespace`; if it is set
     /// stricter, [`Self::effective_move_whitespace`] silently coerces it
     /// back up to `base_whitespace`. Going stricter than the base diff
-    /// would be useless: imara-diff has already declared those lines
+    /// would be useless: the base diff has already declared those lines
     /// equal (so they are not in the delete/add pool to begin with).
     pub move_whitespace: WhitespaceMode,
 }
@@ -282,11 +282,12 @@ enum Tag {
 /// works on a /dense/ array (one [`TaggedLine`] per source line, in
 /// file order). Each line carries two normalised forms:
 /// `base_content` is normalised under the base diff's whitespace mode
-/// and matches the equivalence relation imara used; `move_content`
-/// is normalised under the move-detection whitespace mode (at least
-/// as lenient as the base mode). The slider's boundary check uses
-/// `base_content` -- a slide is only legal between records that
-/// imara would have considered interchangeable -- while the slider's
+/// and matches the equivalence relation the base diff used;
+/// `move_content` is normalised under the move-detection whitespace
+/// mode (at least as lenient as the base mode). The slider's
+/// boundary check uses `base_content` -- a slide is only legal
+/// between records the base diff would have considered
+/// interchangeable -- while the slider's
 /// per-hunk metric and move-detection candidate enumeration use
 /// `move_content`.
 ///
@@ -537,7 +538,7 @@ fn apply_sliders(subject: &mut [TaggedLine], other: &[TaggedLine]) {
     }
 }
 
-/// [`imara_diff::TokenSource`] that emits lines with a chosen
+/// Base-diff token source that emits lines with a chosen
 /// [`WhitespaceMode`] applied. Tokens are `&str` slices of the original
 /// input (no copying).
 #[derive(Clone, Copy)]
@@ -567,8 +568,8 @@ impl<'a> Iterator for NormalisedLines<'a> {
         let (raw, rem) = self.rest.split_at(end);
         self.rest = rem;
         Some(match self.mode {
-            // Same as `imara_diff::sources::lines`: token includes the
-            // trailing newline so CRLF and LF differ.
+            // Standard line-token convention: include the trailing
+            // newline so CRLF and LF differ.
             WhitespaceMode::Exact => raw,
             WhitespaceMode::IgnoreLineEndings => {
                 raw.strip_suffix('\n').unwrap_or(raw).trim_end_matches('\r')
@@ -585,8 +586,7 @@ impl<'a> imara_diff::TokenSource for NormalisedLines<'a> {
         *self
     }
     fn estimate_tokens(&self) -> u32 {
-        // Match what `imara_diff::sources::ByteLines::estimate_tokens`
-        // does: take a small sample and extrapolate.
+        // Take a small sample and extrapolate.
         let sample: usize = self.take(20).map(|line| line.len()).sum();
         if sample == 0 {
             100
@@ -623,6 +623,15 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     );
     let diff = Diff::compute(Algorithm::Histogram, &input);
 
+    // Remember original hunks
+    let base_hunks: Vec<BaseHunk> = diff
+        .hunks()
+        .map(|h| BaseHunk {
+            old_range: h.before.start as usize..h.before.end as usize,
+            new_range: h.after.start as usize..h.after.end as usize,
+        })
+        .collect();
+
     let old_lines_raw: Vec<&str> = old.lines().collect();
     let new_lines_raw: Vec<&str> = new.lines().collect();
 
@@ -631,10 +640,10 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
 
     // Dense per-line classification for the slider phase. One
     // `TaggedLine` per source line on each side: `Tag::Changed` for
-    // lines imara classified as delete/add, `Tag::Unchanged` for LCS-
-    // kept lines. Each line carries both normalisations: `base_content`
-    // for the slider boundary check (imara's equivalence relation) and
-    // `move_content` for move detection.
+    // lines the base diff classified as delete/add, `Tag::Unchanged`
+    // for LCS-kept lines. Each line carries both normalisations:
+    // `base_content` for the slider boundary check (the base diff's
+    // equivalence relation) and `move_content` for move detection.
     let tag_for = |is_changed: bool| {
         if is_changed {
             Tag::Changed
@@ -661,7 +670,7 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         })
         .collect();
 
-    // Slider redistribution. Where imara left a slidable boundary --
+    // Slider redistribution. Where the base diff left a slidable boundary --
     // the boundary record on this side is identical (under the
     // equivalence relation) to its LCS-kept neighbour just outside the
     // run -- shift the hunk by one if that brings its boundary content
@@ -683,6 +692,10 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     let initial_candidates = enumerate_candidate_blocks(&tagged_old, &tagged_new, config);
     let mut block_candidates =
         merge_candidates(initial_candidates, &tagged_old, &tagged_new, config);
+
+    // Filter out moves in the same original hunk
+    block_candidates.retain(|c| !within_single_base_hunk(c, &base_hunks));
+
     block_candidates.sort_by(|lhs, rhs| {
         rhs.anchor_count.cmp(&lhs.anchor_count).then_with(|| {
             rhs.similarity_sum
@@ -844,6 +857,12 @@ fn emit_pending_hunk(
 // Internal: candidate enumeration
 // ---------------------------------------------------------------------------
 
+/// Original hunks. Ranges of lines, 0 indexed half open
+struct BaseHunk {
+    old_range: Range<usize>,
+    new_range: Range<usize>,
+}
+
 #[derive(Clone, Copy)]
 struct CandidateBlock {
     old_start: usize,
@@ -948,6 +967,16 @@ fn compute_candidate_block(
         new_end: new_start + len,
         anchor_count: len,
         similarity_sum,
+    })
+}
+
+/// Check whether a move candidate has both side coming from the same hunk
+fn within_single_base_hunk(candidate: &CandidateBlock, hunks: &[BaseHunk]) -> bool {
+    hunks.iter().any(|h| {
+        h.old_range.start <= candidate.old_start
+            && candidate.old_end <= h.old_range.end
+            && h.new_range.start <= candidate.new_start
+            && candidate.new_end <= h.new_range.end
     })
 }
 

@@ -88,10 +88,9 @@ fn render_dashboard_html(state: &DashboardState) -> String {
     assert!(pick_mods(&result).is_empty());
 }
 
-/// A Python function moves into a class wrapper.  Body lines pick up 4
-/// extra spaces of indentation; trim normalisation collapses that.  The
-/// body is a single contiguous move.  `def main():` and its body are
-/// byte-identical between the two files and must stay out of the output.
+/// A Python function gets wrapped in a class. The body lines pick up 4
+/// extra spaces of indentation and the signature gains `self`, but the
+/// function stays at the top of the file. This is not considered a move
 #[test]
 fn move_python_function_into_class_with_indentation_change() {
     let old = "\
@@ -133,20 +132,20 @@ def main():
 ";
     let result = diff_with_moves(old, new);
 
-    let mv = pick_moves(&result);
-    assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     assert!(
-        contains_substring_sequence(
-            &mv[0].new_lines,
-            &[
-                "cache_key = f",
-                "cached = cache.get(cache_key)",
-                "if cached is not None:",
-            ],
-        ),
-        "function body should be a contiguous moved block, got {:#?}",
-        mv[0]
+        pick_moves(&result).is_empty(),
+        "the function stays at the top of the file; the wrap is not a relocation, got {result:#?}"
     );
+    let mods = pick_mods(&result);
+    assert_eq!(
+        mods.len(),
+        1,
+        "expected one modification covering the wrapped function, got {result:#?}"
+    );
+    assert!(mods[0]
+        .new_content
+        .iter()
+        .any(|l| l.contains("cache_key = f")),);
 
     for needle in [
         "def main():",
@@ -293,24 +292,18 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
         "expected one grouped modification for the helper swap, got {result:#?}"
     );
 
-    assert!(
-        mv[0]
-            .new_lines
-            .iter()
-            .any(|l| l.contains("fn helper_format_currency"))
-    );
-    assert!(
-        mods[0]
-            .old_content
-            .iter()
-            .any(|l| l.contains("fn helper_legacy_unused"))
-    );
-    assert!(
-        mods[0]
-            .new_content
-            .iter()
-            .any(|l| l.contains("fn helper_format_percentage"))
-    );
+    assert!(mv[0]
+        .new_lines
+        .iter()
+        .any(|l| l.contains("fn helper_format_currency")));
+    assert!(mods[0]
+        .old_content
+        .iter()
+        .any(|l| l.contains("fn helper_legacy_unused")));
+    assert!(mods[0]
+        .new_content
+        .iter()
+        .any(|l| l.contains("fn helper_format_percentage")));
 
     for needle in [
         "fn anchor_format_record",
@@ -369,11 +362,10 @@ fn rebuild_search_index(store: &DocumentStore, opts: IndexOpts) -> IndexReport {
     let mv = pick_moves(&result);
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     let m = mv[0];
-    assert!(
-        m.new_lines
-            .iter()
-            .any(|l| l.contains("fn dispatch_request"))
-    );
+    assert!(m
+        .new_lines
+        .iter()
+        .any(|l| l.contains("fn dispatch_request")));
     let section_count = m
         .new_lines
         .iter()
@@ -430,11 +422,10 @@ fn marker_anchor_walk_tree(root: &TreeNode, visitor: &mut dyn TreeVisitor) {
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     let m = mv[0];
 
-    assert!(
-        m.new_lines
-            .iter()
-            .any(|l| l.contains("fn marker_helper_serialise_id"))
-    );
+    assert!(m
+        .new_lines
+        .iter()
+        .any(|l| l.contains("fn marker_helper_serialise_id")));
 
     assert_eq!(m.old_range, LineRange::new(1, 5));
     assert_eq!(m.new_range, LineRange::new(13, 17));
@@ -806,18 +797,14 @@ fn big_helper_render_document(doc: &Document, target: &mut Output) -> io::Result
     let adds = pick_additions(&result);
     assert_eq!(dels.len(), 1);
     assert_eq!(adds.len(), 1);
-    assert!(
-        dels[0]
-            .old_content
-            .iter()
-            .any(|l| l.contains("fn small_helper_emit_token"))
-    );
-    assert!(
-        adds[0]
-            .new_content
-            .iter()
-            .any(|l| l.contains("fn small_helper_emit_token"))
-    );
+    assert!(dels[0]
+        .old_content
+        .iter()
+        .any(|l| l.contains("fn small_helper_emit_token")));
+    assert!(adds[0]
+        .new_content
+        .iter()
+        .any(|l| l.contains("fn small_helper_emit_token")));
 
     for needle in [
         "fn big_helper_render_document",

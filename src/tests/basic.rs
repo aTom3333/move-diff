@@ -97,12 +97,10 @@ fn lookup_user_settings(user_id: UserId) -> Settings {
     assert!(pick_mods(&result).is_empty());
     let dels = pick_deletions(&result);
     assert_eq!(dels.len(), 1);
-    assert!(
-        dels[0]
-            .old_content
-            .iter()
-            .any(|l| l.contains("fn lookup_user_settings"))
-    );
+    assert!(dels[0]
+        .old_content
+        .iter()
+        .any(|l| l.contains("fn lookup_user_settings")));
 
     for needle in [
         "fn primary_workflow",
@@ -148,16 +146,14 @@ fn modern_evaluate_metric(input: &ModernInput) -> ModernMetric {
     assert!(pick_deletions(&result).is_empty());
 
     let m = mods[0];
-    assert!(
-        m.old_content
-            .iter()
-            .any(|l| l.contains("fn legacy_compute_score"))
-    );
-    assert!(
-        m.new_content
-            .iter()
-            .any(|l| l.contains("fn modern_evaluate_metric"))
-    );
+    assert!(m
+        .old_content
+        .iter()
+        .any(|l| l.contains("fn legacy_compute_score")));
+    assert!(m
+        .new_content
+        .iter()
+        .any(|l| l.contains("fn modern_evaluate_metric")));
     assert!(
         !m.new_content.iter().any(|l| l.contains("legacy_extract")),
         "legacy content must not leak into new_content"
@@ -177,12 +173,10 @@ fn empty_old_file_yields_single_addition() {
     let adds = pick_additions(&result);
     assert_eq!(adds.len(), 1);
     assert_eq!(adds[0].new_content.len(), RUST_FILE.lines().count());
-    assert!(
-        adds[0]
-            .new_content
-            .iter()
-            .any(|l| l.contains("pub struct RequestRouter"))
-    );
+    assert!(adds[0]
+        .new_content
+        .iter()
+        .any(|l| l.contains("pub struct RequestRouter")));
 }
 
 #[test]

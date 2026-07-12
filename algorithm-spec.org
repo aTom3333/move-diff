@@ -242,8 +242,9 @@ also means consumers that never need per-line highlights pay nothing.
 The algorithm proceeds in five phases.
 
 *** Base line diff
-Run a conventional line-level diff (Histogram, via =imara-diff=) on the
-/raw/ lines of =old= and =new=.  This phase identifies which lines are
+Run a conventional line-level diff (Histogram, via the underlying
+diff library) on the /raw/ lines of =old= and =new=.  This phase
+identifies which lines are
 unchanged, which are candidates for deletion, and which are candidates for
 addition.  No move logic yet.
 
@@ -261,7 +262,7 @@ normalised form is used only for matching; the raw line is preserved for
 the final output.
 
 *** Slider redistribution
-Where imara left a slidable boundary, redistribute /which specific file
+Where the base diff left a slidable boundary, redistribute /which specific file
 lines/ are classified as deleted or added. The total content set of each
 side is preserved -- a slide is a content-neutral re-classification --
 but the file positions can change in ways that let move detection align
@@ -309,9 +310,10 @@ touching LCS lines.
 
 The boundary equivalence is the *base* diff's equality relation
 (=base_whitespace=), not the move-detection one. Sliding can only swap
-records that imara already considered interchangeable; using a more
-lenient comparison here would let the slider redistribute lines that
-imara's LCS does not actually consider equal, corrupting the
+records that the base diff already considered interchangeable; using
+a more lenient comparison here would let the slider redistribute
+lines that the base diff's LCS does not actually consider equal,
+corrupting the
 classification. The move-detection whitespace mode applies only to
 the per-hunk benefit metric (and to candidate enumeration in the
 later move-detection phase), not to the slider's legality check.
@@ -361,10 +363,10 @@ duplicate-heavy inputs.
 
 Move detection's whitespace mode is always at least as lenient as the
 base diff's: a line that the base diff considers different may be paired
-as a move, but the converse is impossible (imara-diff has already declared
-lines that survive the base diff's stricter-or-equal comparison as equal, and
-they are therefore not in the delete/add pool that move detection works
-over).
+as a move, but the converse is impossible (the base diff has already
+declared lines that survive the base diff's stricter-or-equal
+comparison as equal, and they are therefore not in the delete/add
+pool that move detection works over).
 
 *** Candidate block enumeration
 For every position in the deleted list whose normalised content also appears
@@ -472,6 +474,44 @@ moved-block boundaries on each side are simply the first and last
 anchor positions on that side, regardless of how many unanchored
 lines sit between them.
 
+*** Reject same-base-hunk candidates
+
+**Why this exists.** Move detection runs under
+=move_whitespace= (typically more lenient than =base_whitespace= --
+ignoring leading/trailing whitespace by default). The base diff
+flags lines as changed whenever the byte content differs, including
+whitespace. So a region where the only thing that happened is an
+indentation shift -- e.g. a block of code dragged out one level
+because the surrounding =if= was removed -- looks to the base diff
+like a contiguous run of deletions and additions, and to move
+detection like a perfect match (whitespace stripped). Without
+guarding, the algorithm reports such a region as a /move/, which is
+misleading: the lines never relocated; they stayed in the same
+neighbourhood with different indentation.
+
+The discriminator is whether the candidate's old range and its new
+range live inside the /same/ base hunk. Real moves cross
+LCS-anchored context between old and new -- there are kept lines
+between the source location and the destination, which is precisely
+what splits base hunks. Local shifts stay within one base hunk
+because the change is contiguous on both sides with no kept content
+between source and destination.
+
+**How.** After the merge pass, reject any candidate for which there
+exists an base hunk =H= such that =candidate.old_range ⊆ H.before=
+AND =candidate.new_range ⊆ H.after=. Rejected candidate lines
+remain =Tag::Changed= and flow into the regular hunk output via the
+lockstep walk, where they show as a modification on the surrounding
+=LineHunk=.
+
+**Edge case.** A file with a single massive contiguous rewrite
+produces one giant base hunk, in which case real internal moves
+would be rejected by this filter. That is accepted: if everything
+in the region is changed, there is no LCS-kept anchor to claim
+relocation against, and the user who wants the move detected
+anyway can re-run with =base_whitespace= relaxed so the base diff
+emits more granular hunks.
+
 *** Greedy candidate selection
 Sort the merged candidate blocks by =anchor_count= (highest first),
 with =similarity_sum= as tiebreaker.  Walk the list and accept each
@@ -540,7 +580,7 @@ move, emitted as =Vec<LineHunk>=.  Whitespace normalisation is /not/ applied
 at this level; consumers want to see what actually changed, including
 formatting.  Each emitted =LineHunk= has its own =inner_word_diff= populated.
 
-Implementation candidate: reuse =imara-diff= over the block's two slices.
+Implementation candidate: reuse the base diff over the block's two slices.
 
 ** Level 3: word-wise diff
 A token-level diff (e.g. Myers or Histogram, applied to the token sequence of
@@ -607,7 +647,7 @@ move detection).
 
 *** Constraint: move >= base
 =move_whitespace= must be at least as lenient as =base_whitespace=.
-Going stricter would be useless: imara-diff has already declared the
+Going stricter would be useless: the base diff has already declared the
 stricter-equal lines to be the same and they are not in the delete/add
 pool that move detection scans. If the user configures a stricter
 =move_whitespace=, the implementation silently coerces it up to
@@ -751,7 +791,7 @@ current API shape:
 - [X] Slider redistribution. Hunks at slidable boundaries
       shift if doing so improves the longest aligned content run with
       the other side. Closes the in-hunk boundary cases (closing =}=
-      etc.) without grabbing LCS-anchored lines from outside imara's
+      etc.) without grabbing LCS-anchored lines from outside the base diff's
       delete/add set.
 - [X] Output assembly: group adjacent leftover deletion+addition runs into
       a single =LineHunk= with both sides populated (modification grouping).
