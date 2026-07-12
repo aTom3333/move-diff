@@ -143,10 +143,10 @@ pub struct MoveConfig {
     /// line are not eligible to form a move on their own.
     pub min_alphanumeric: usize,
 
-    /// Minimum number of lines for a move block to be considered.
-    /// Candidates shorter than this are not enumerated at all, so their
-    /// lines fall through to additions/deletions like any other
-    /// unclaimed delete/add lines.
+    /// Minimum number of matched (anchor) lines a move block must contain,
+    /// checked after candidate merging. Merged blocks with fewer anchors are
+    /// discarded and their lines fall through to additions/deletions like any
+    /// other unclaimed delete/add lines.
     pub min_move_lines: usize,
 
     /// Minimum per-line similarity, in [0.0, 1.0], for a pair of lines
@@ -693,6 +693,12 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     let mut block_candidates =
         merge_candidates(initial_candidates, &tagged_old, &tagged_new, config);
 
+    // A move must relocate at least `min_move_lines` matched lines. Applied
+    // after merging so short runs can first combine into a larger block; a
+    // block that stays small (e.g. a lone swapped line) is dropped and its
+    // lines fall through to additions/deletions.
+    block_candidates.retain(|c| c.anchor_count >= config.min_move_lines);
+
     // Filter out moves in the same original hunk
     block_candidates.retain(|c| !within_single_base_hunk(c, &base_hunks));
 
@@ -905,9 +911,8 @@ fn similarity_at(
 
 /// Extend a candidate block forward as long as both sides remain
 /// `Tag::Changed` and each pair scores at least `config.min_similarity`.
-/// Returns `None` if the resulting block is too short to be a move
-/// (under `min_move_lines`) or has no representative line (every line
-/// has fewer alphanumeric characters than `min_alphanumeric`).
+/// Returns `None` if the block has no representative line (every line has
+/// fewer alphanumeric characters than `min_alphanumeric`).
 fn compute_candidate_block(
     tagged_old: &[TaggedLine],
     tagged_new: &[TaggedLine],
@@ -942,9 +947,6 @@ fn compute_candidate_block(
         }
         similarity_sum += sim;
         len += 1;
-    }
-    if len < config.min_move_lines {
-        return None;
     }
     let has_representative = (old_start..old_start + len).any(|i| {
         tagged_old[i]
