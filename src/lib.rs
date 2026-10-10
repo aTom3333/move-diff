@@ -408,6 +408,49 @@ fn longest_consecutive_match(
     best
 }
 
+/// Number of lines of `hunk` that match, in order, [`Tag::Changed`] lines of
+/// `other` with the same content: the length of their longest common subsequence.
+fn ordered_match_count(
+    subject: &[TaggedLine],
+    hunk: Hunk,
+    other: &[TaggedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> usize {
+    use imara_diff::{Algorithm, Diff, InternedInput};
+
+    // Lines of `other` whose content is nowhere in the hunk cannot be part
+    // of the common subsequence, so we leave them out.
+    let hunk_lines = &subject[hunk.start..hunk.end];
+    let mut positions: Vec<usize> = hunk_lines
+        .iter()
+        .filter_map(|t| other_by_content.get(t.move_content))
+        .flatten()
+        .copied()
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+
+    let mut input = InternedInput::default();
+    input.update_before(hunk_lines.iter().map(|t| t.move_content));
+    input.update_after(positions.iter().map(|&j| other[j].move_content));
+    let diff = Diff::compute(Algorithm::Myers, &input);
+    hunk_lines.len() - diff.count_removals() as usize
+}
+
+/// How well `hunk` lines up with `other`: its longest run of consecutive
+/// matching lines, then its number of lines matching in order.
+fn hunk_score(
+    subject: &[TaggedLine],
+    hunk: Hunk,
+    other: &[TaggedLine],
+    other_by_content: &HashMap<&str, Vec<usize>>,
+) -> (usize, usize) {
+    (
+        longest_consecutive_match(subject, hunk, other, other_by_content),
+        ordered_match_count(subject, hunk, other, other_by_content),
+    )
+}
+
 /// Return the slide on `hunk` in `direction` if it is legal: the
 /// LCS-kept neighbour just outside the run must have the same content
 /// as the boundary record being released. Pure -- no mutation, no
@@ -500,13 +543,13 @@ fn saturate_hunk(
     other: &[TaggedLine],
     other_by_content: &HashMap<&str, Vec<usize>>,
 ) -> Hunk {
-    let mut current = longest_consecutive_match(subject, hunk, other, other_by_content);
+    let mut current = hunk_score(subject, hunk, other, other_by_content);
     let mut current_hunk = hunk;
 
     for direction in [SlideDir::Down, SlideDir::Up] {
         while let Some(op) = propose_slide(subject, current_hunk, direction) {
             let predicted = hunk_after_slide(subject, &op);
-            let trial = longest_consecutive_match(subject, predicted, other, other_by_content);
+            let trial = hunk_score(subject, predicted, other, other_by_content);
             if trial <= current {
                 break;
             }
@@ -558,7 +601,7 @@ fn try_apply_slides_pass(
 
 /// Slider redistribution on one side: shift hunk boundaries to improve
 /// per-hunk alignment with `other`. The metric is per-hunk -- comparing
-/// the longest aligned run between this hunk and `other`, before vs
+/// the [`hunk_score`] of this hunk against `other`, before vs
 /// after each candidate slide -- so smaller hunks aren't starved by a
 /// much larger move elsewhere in the file. A slide is applied only
 /// when it strictly improves the metric, which also kills oscillation:
@@ -747,31 +790,53 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     // lines fall through to additions/deletions.
     block_candidates.retain(|c| c.anchor_count >= config.min_move_lines);
 
-    // Filter out moves in the same original hunk
-    block_candidates.retain(|c| !within_single_base_hunk(c, &base_hunks));
-
     block_candidates.sort_by(|lhs, rhs| {
-        rhs.anchor_count.cmp(&lhs.anchor_count).then_with(|| {
-            rhs.similarity_sum
-                .partial_cmp(&lhs.similarity_sum)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        rhs.content_anchor_count
+            .cmp(&lhs.content_anchor_count)
+            .then_with(|| {
+                rhs.similarity_sum
+                    .partial_cmp(&lhs.similarity_sum)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
+
+    // A candidate with both sides in the same base hunk is a change in
+    // place, not a move.
+    let (in_place_candidates, move_candidates): (Vec<CandidateBlock>, Vec<CandidateBlock>) =
+        block_candidates
+            .into_iter()
+            .partition(|c| within_single_base_hunk(c, &base_hunks));
 
     let mut results: Vec<DiffEntry> = Vec::new();
 
+    // Lines that a change in place holds: they stay ordinary changes.
+    let mut held_old = vec![false; tagged_old.len()];
+    let mut held_new = vec![false; tagged_new.len()];
+
     // Greedy acceptance. A candidate is accepted if every line in
-    // both its old and new ranges is still `Tag::Changed` (not yet
-    // claimed by a higher-priority move). Accepted candidates flip
-    // their lines to `Tag::Moved` on both sides; the ranges can
-    // differ in length when the candidate is a merged block.
-    for candidate in block_candidates.iter() {
+    // both its old and new ranges is still `Tag::Changed` and not held
+    // (not yet claimed by a higher-priority candidate). Accepted
+    // candidates flip their lines to `Tag::Moved` on both sides; the
+    // ranges can differ in length when the candidate is a merged block.
+    for candidate in move_candidates.iter() {
         let old_range = candidate.old_start..candidate.old_end;
         let new_range = candidate.new_start..candidate.new_end;
 
-        let free = old_range.clone().all(|i| tagged_old[i].tag == Tag::Changed)
-            && new_range.clone().all(|j| tagged_new[j].tag == Tag::Changed);
-        if !free {
+        if !is_free(candidate, &tagged_old, &tagged_new, &held_old, &held_new) {
+            continue;
+        }
+        // A change in place that shares lines with the move and pairs its
+        // own lines at least as closely holds them, so the move loses them.
+        for local in &in_place_candidates {
+            if overlaps(local, candidate)
+                && local.average_similarity() >= candidate.average_similarity()
+                && is_free(local, &tagged_old, &tagged_new, &held_old, &held_new)
+            {
+                held_old[local.old_start..local.old_end].fill(true);
+                held_new[local.new_start..local.new_end].fill(true);
+            }
+        }
+        if !is_free(candidate, &tagged_old, &tagged_new, &held_old, &held_new) {
             continue;
         }
 
@@ -951,7 +1016,10 @@ struct CandidateBlock {
     /// `new_end - new_start`. After merging, those spans can exceed
     /// `anchor_count` (extra unanchored lines on either side).
     anchor_count: usize,
-    /// Sum of per-line similarities across the anchor pairs.
+    /// The anchor pairs whose line is representative. Candidates are ranked by
+    /// them, so lines such as `}` do not make a candidate win.
+    content_anchor_count: usize,
+    /// Sum of per-line similarities across the representative anchor pairs.
     similarity_sum: f32,
 }
 
@@ -992,7 +1060,16 @@ fn compute_candidate_block(
     new_start: usize,
     config: &MoveConfig,
 ) -> Option<CandidateBlock> {
+    let is_representative = |i: usize| {
+        tagged_old[i]
+            .move_content
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            >= config.min_alphanumeric
+    };
     let mut len = 0;
+    let mut content_anchor_count = 0;
     let mut similarity_sum: f32 = 0.0;
     loop {
         let i = old_start + len;
@@ -1015,21 +1092,13 @@ fn compute_candidate_block(
         if sim < config.min_similarity {
             break;
         }
-        similarity_sum += sim;
+        if is_representative(i) {
+            content_anchor_count += 1;
+            similarity_sum += sim;
+        }
         len += 1;
     }
-    let has_representative = (old_start..old_start + len).any(|i| {
-        tagged_old[i]
-            .move_content
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .count()
-            >= config.min_alphanumeric
-    });
-    if !has_representative {
-        return None;
-    }
-    if len == 0 {
+    if content_anchor_count == 0 {
         return None;
     }
     Some(CandidateBlock {
@@ -1038,8 +1107,35 @@ fn compute_candidate_block(
         new_start,
         new_end: new_start + len,
         anchor_count: len,
+        content_anchor_count,
         similarity_sum,
     })
+}
+
+impl CandidateBlock {
+    fn average_similarity(&self) -> f32 {
+        self.similarity_sum / self.content_anchor_count as f32
+    }
+}
+
+/// Whether two candidates share a line on either side.
+fn overlaps(a: &CandidateBlock, b: &CandidateBlock) -> bool {
+    (a.old_start < b.old_end && b.old_start < a.old_end)
+        || (a.new_start < b.new_end && b.new_start < a.new_end)
+}
+
+/// Whether every line of `candidate` is still [`Tag::Changed`] and not held.
+fn is_free(
+    candidate: &CandidateBlock,
+    tagged_old: &[TaggedLine],
+    tagged_new: &[TaggedLine],
+    held_old: &[bool],
+    held_new: &[bool],
+) -> bool {
+    (candidate.old_start..candidate.old_end)
+        .all(|i| tagged_old[i].tag == Tag::Changed && !held_old[i])
+        && (candidate.new_start..candidate.new_end)
+            .all(|j| tagged_new[j].tag == Tag::Changed && !held_new[j])
 }
 
 /// Check whether a move candidate has both side coming from the same hunk
@@ -1106,6 +1202,7 @@ fn merge_block_pair(a: CandidateBlock, b: CandidateBlock) -> CandidateBlock {
         new_start: a.new_start,
         new_end: b.new_end,
         anchor_count: a.anchor_count + b.anchor_count,
+        content_anchor_count: a.content_anchor_count + b.content_anchor_count,
         similarity_sum: a.similarity_sum + b.similarity_sum,
     }
 }
@@ -1125,11 +1222,13 @@ fn merge_candidates(
 ) -> Vec<CandidateBlock> {
     let mut sorted = candidates;
     sorted.sort_by(|a, b| {
-        b.anchor_count.cmp(&a.anchor_count).then_with(|| {
-            b.similarity_sum
-                .partial_cmp(&a.similarity_sum)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        b.content_anchor_count
+            .cmp(&a.content_anchor_count)
+            .then_with(|| {
+                b.similarity_sum
+                    .partial_cmp(&a.similarity_sum)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
 
     let mut absorbed = vec![false; sorted.len()];

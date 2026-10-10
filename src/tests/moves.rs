@@ -836,3 +836,120 @@ fn big_helper_render_document(doc: &Document, target: &mut Output) -> io::Result
         );
     }
 }
+
+/// Lines rewritten in place stay ordinary changes even when an identical
+/// copy of them is deleted elsewhere: the copy does not become their source,
+/// though it also shares a loosely similar line with the new code.
+#[test]
+fn rewrite_in_place_beats_an_equal_deleted_copy() {
+    let old = "\
+fn load_from_archive(archive: &Archive) -> Vec<Entry> {
+    let raw = archive.read_all();
+    match archive.fetch() {
+        Some(raw) => archive.decode(raw),
+    };
+    let rows = raw.split_records();
+    let valid = rows.into_iter().filter(Row::is_valid);
+    let entries = valid.map(Entry::parse).collect();
+    archive.close();
+    entries.into_iter().rev().collect()
+}
+
+fn load_from_server(client: &Client) -> Vec<Entry> {
+    let raw = client.fetch();
+    let rows = raw.split_records();
+    let valid = rows.into_iter().filter(Row::is_valid);
+    let entries = valid.map(Entry::parse).collect();
+    log_count(&entries);
+    entries.into_iter().take(LIMIT).collect()
+}
+";
+    let new = "\
+fn load_from_server(client: &Client) -> Vec<Entry> {
+    match client.fetch() {
+        Ok(raw) => {
+            let rows = raw.split_records();
+            let valid = rows.into_iter().filter(Row::is_valid);
+            let entries = valid.map(Entry::parse).collect();
+            Ok(entries)
+        }
+        Err(error) => Err(error),
+    }
+}
+";
+    let result = diff_with_moves(old, new);
+
+    assert!(
+        pick_moves(&result).is_empty(),
+        "expected no move, got {result:#?}"
+    );
+    let archive_deleted = pick_deletions(&result).into_iter().any(|h| {
+        contains_substring_sequence(
+            &h.old_content,
+            &[
+                "let rows = raw.split_records()",
+                "let valid = rows.into_iter()",
+                "let entries = valid.map",
+            ],
+        )
+    });
+    assert!(
+        archive_deleted,
+        "the archive function must be a plain deletion, got {result:#?}"
+    );
+}
+
+/// Of two deleted copies of moved lines, the exact one is the source, even
+/// though only the other one is followed by a closing brace like the new code.
+#[test]
+fn closing_brace_does_not_decide_the_source() {
+    let anchor = "\
+fn anchor_long_function_used_as_lcs(args: &AnchorArgs) -> AnchorResult {
+    let mut state = AnchorState::default();
+    state.warm_up(args);
+    state.run_phase_one();
+    state.run_phase_two();
+    state.run_phase_three();
+    state.run_phase_four();
+    state.cool_down();
+    state.collect_result()
+}
+";
+    let copies = "\
+fn draw_legacy(surface: &Surface) {
+    let frame = view.begin_frame();
+    let layers = frame.collect_layers(LEGACY);
+    let image = layers.compose_into(frame);
+}
+
+impl Renderer {
+    fn draw(&self, view: &View) {
+        let frame = view.begin_frame();
+        let layers = frame.collect_layers();
+        let image = layers.compose_into(frame);
+        self.present(image);
+    }
+}
+";
+    let moved = "\
+fn render(view: &View) {
+    let frame = view.begin_frame();
+    let layers = frame.collect_layers();
+    let image = layers.compose_into(frame);
+}
+";
+    let old = format!("{anchor}\n{copies}");
+    let new = format!("{moved}\n{anchor}");
+    let result = diff_with_moves(&old, &new);
+
+    let mv = pick_moves(&result);
+    assert_eq!(mv.len(), 1, "expected one move, got {result:#?}");
+    assert!(
+        mv[0]
+            .old_lines
+            .iter()
+            .any(|l| l.contains("let layers = frame.collect_layers();")),
+        "the exact copy must be the source, got {:#?}",
+        mv[0]
+    );
+}

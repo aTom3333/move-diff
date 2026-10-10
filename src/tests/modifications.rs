@@ -234,15 +234,25 @@ fn process_payload(payload: Payload) -> Output {
         );
     }
 
-    // The whole function is one move, from its signature to its last statement.
+    // The whole function is one move, from its signature to its closing brace.
     let moves = pick_moves(&result);
     assert_eq!(moves.len(), 1, "expected one move, got {result:#?}");
     let m = moves[0];
     for lines in [&m.old_lines, &m.new_lines] {
         assert!(
-            lines[0].contains("fn process_payload")
-                && lines.iter().any(|l| l.contains("Output::from_signed")),
+            lines[0].contains("fn process_payload") && lines.last().is_some_and(|l| l == "}"),
             "the move must cover the whole function, got {m:#?}"
+        );
+    }
+
+    // Outside the move, only the blank lines separating the functions change.
+    for h in pick_hunks(&result) {
+        assert!(
+            h.old_content
+                .iter()
+                .chain(&h.new_content)
+                .all(|l| l.is_empty()),
+            "only blank separator lines may change outside the move, got {h:#?}"
         );
     }
 
