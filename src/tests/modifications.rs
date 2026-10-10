@@ -163,25 +163,8 @@ fn small_function(input: &Input) -> Output {
     }
 }
 
-/// A big function moves AND undergoes several interleaved internal edits:
-/// one line is modified, one is inserted, one is deleted, and two are
-/// swapped intra-block.  The desired output structure:
-///
-/// * The unchanged-during-move regions form moves (split by the edits).
-/// * The intra-block swap of `persist_signed` and `audit_log` is a pair of
-///   single-line relocations of identical content.  Per design intent and
-///   the minimum-block-size filter, those are noise for a reviewer and must
-///   NOT appear anywhere in the output -- neither as moves, nor as
-///   additions, nor as deletions.
-/// * The modified `raw_signature` line is one grouped modification (single
-///   `LineHunk` with both `old_content` and `new_content`).
-/// * The added `context` line is a pure addition, untouched by any
-///   modification or move.
-/// * The deleted `validated` line is a pure deletion, likewise pure.
-/// * The big anchor function is unchanged content and stays out of the
-///   output entirely.
-/// * Every hunk's range length matches its content length (catches a
-///   downstream grouping bug where the range can over-cover).
+/// A function that moves with a modified, an added, a deleted and two swapped
+/// lines is one move whose inner diff holds those edits.
 #[test]
 fn complex_moved_function_with_interleaved_edits() {
     let anchor = "\
@@ -251,120 +234,50 @@ fn process_payload(payload: Payload) -> Output {
         );
     }
 
-    // The modified raw_signature line is one grouped modification with the
-    // old line on one side and the new line on the other.
-    let sig_mod = pick_mods(&result).into_iter().find(|h| {
-        h.old_content
-            .iter()
-            .any(|l| l.contains("compute_signature(&header"))
-            && h.new_content
-                .iter()
-                .any(|l| l.contains("compute_signature_v2(&header"))
-    });
-    assert!(
-        sig_mod.is_some(),
-        "the raw_signature change must be a single grouped modification, got {result:#?}"
-    );
-
-    // The new context line is a pure addition.  It must not appear in any
-    // modification hunk and must not appear in any move.
-    let context_add = pick_additions(&result).into_iter().find(|h| {
-        h.new_content
-            .iter()
-            .any(|l| l.contains("let context = build_context"))
-    });
-    assert!(
-        context_add.is_some(),
-        "the new context line must appear as an addition, got {result:#?}"
-    );
-    for m in pick_mods(&result) {
+    // The whole function is one move, from its signature to its last statement.
+    let moves = pick_moves(&result);
+    assert_eq!(moves.len(), 1, "expected one move, got {result:#?}");
+    let m = moves[0];
+    for lines in [&m.old_lines, &m.new_lines] {
         assert!(
-            !m.new_content.iter().any(|l| l.contains("build_context")),
-            "build_context is purely added; must not appear in a modification: {m:#?}"
+            lines[0].contains("fn process_payload")
+                && lines.iter().any(|l| l.contains("Output::from_signed")),
+            "the move must cover the whole function, got {m:#?}"
         );
     }
-    for m in pick_moves(&result) {
-        assert!(
-            !m.new_lines.iter().any(|l| l.contains("build_context")),
-            "build_context is purely added; must not appear in a move: {m:#?}"
-        );
-    }
-    // Nothing else bleeds into the context addition.
-    for a in pick_additions(&result) {
-        if a.new_content.iter().any(|l| l.contains("build_context")) {
-            assert!(
-                !a.new_content
-                    .iter()
-                    .any(|l| l.contains("compute_signature")),
-                "the context addition must not include the modified raw_signature line, got {a:#?}"
-            );
-        }
-    }
 
-    // The validated line is a pure deletion with the same isolation guarantees.
-    let validated_del = pick_deletions(&result).into_iter().find(|h| {
-        h.old_content
-            .iter()
-            .any(|l| l.contains("let validated = validate_envelope"))
-    });
-    assert!(
-        validated_del.is_some(),
-        "the validated line must appear as a deletion, got {result:#?}"
+    // The edits are the inner diff of the move.
+    let inner: Vec<(Vec<&str>, Vec<&str>)> = m
+        .inner_line_diff
+        .iter()
+        .map(|h| {
+            (
+                h.old_content.iter().map(String::as_str).collect(),
+                h.new_content.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        inner,
+        vec![
+            (
+                vec!["    let raw_signature = compute_signature(&header, &body);"],
+                vec!["    let raw_signature = compute_signature_v2(&header, &body, &metadata);"],
+            ),
+            (
+                vec!["    let validated = validate_envelope(&envelope);"],
+                vec!["    let context = build_context(&envelope);"],
+            ),
+            (vec!["    persist_signed(&signed);"], vec![]),
+            (vec![], vec!["    persist_signed(&signed);"]),
+        ],
+        "unexpected inner diff in {m:#?}"
     );
-    for m in pick_mods(&result) {
-        assert!(
-            !m.old_content
-                .iter()
-                .any(|l| l.contains("validate_envelope")),
-            "validate_envelope is purely deleted; must not appear in a modification: {m:#?}"
-        );
-    }
-    for d in pick_deletions(&result) {
-        if d.old_content
-            .iter()
-            .any(|l| l.contains("validate_envelope"))
-        {
-            assert!(
-                !d.old_content
-                    .iter()
-                    .any(|l| l.contains("compute_signature")),
-                "the validated deletion must not include the modified raw_signature line, got {d:#?}"
-            );
-        }
-    }
-
-    // The unchanged-during-move header/body/metadata travel as one contiguous move.
-    assert!(
-        pick_moves(&result)
-            .iter()
-            .any(|m| contains_substring_sequence(
-                &m.new_lines,
-                &[
-                    "let header = extract_header",
-                    "let body = extract_body",
-                    "let metadata = parse_metadata",
-                ],
-            )),
-        "header/body/metadata must form a contiguous move, got {result:#?}"
-    );
-
-    // The intra-block swap of persist_signed and audit_log: each side is a
-    // single-line relocation of identical content.  Per the minimum-move-
-    // block-size filter, these are too small to be a move, and per design
-    // intent the unchanged content does not need to be flagged.  They must
-    // not appear anywhere in the output -- not as a move, not as an
-    // addition, not as a deletion.
-    for needle in ["persist_signed", "audit_log"] {
-        assert!(
-            !appears_in_output(&result, needle),
-            "{needle:?} is a single-line shift of identical content and must not appear, got {result:#?}"
-        );
-    }
 
     // Every hunk's reported range length matches the number of lines it
     // actually carries.  Catches an output-assembly grouping bug where the
     // range can span lines that are not in the hunk.
-    for h in pick_hunks(&result) {
+    for h in pick_hunks(&result).into_iter().chain(&m.inner_line_diff) {
         if !h.old_content.is_empty() {
             assert_eq!(
                 h.old_content.len(),

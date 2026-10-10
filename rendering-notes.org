@@ -164,6 +164,103 @@ The table must be recomputed whenever the diff is recomputed (i.e. when either
 buffer is edited).  vdiff does this in =vdiff--refresh-line-maps=; a similar
 function will be needed here.
 
+* Reviewing a change set with moves across files
+
+Once moves are detected across files, a review is no longer one side-by-side
+view of one old file and one new file. Code leaves one file and lands in another,
+possibly modified, and a review must still show every deletion.
+
+** The rule
+
+Every changed line, old or new, is shown in full exactly once. Everywhere else
+it appears as a one-line link.
+
+The review stays a list of the files in the change set, each with its own diff.
+Moves only change what goes inside each file's diff.
+
+** Moves are reviewed at the destination
+
+In the file that received the code, each moved-in region is shown side by side
+against the old region it came from, with the inner diff of the move. A header
+line names the origin:
+
+#+begin_example
+history.py
+   1 + """Commit information."""
+     | <- from report.py 479-595 (modified)
+ 479 - class SvnData:                 |  18 + class GitData:
+ 480   #----------------------------  |  19   #---------------------------
+ ...
+     | end of report.py 479-595
+#+end_example
+
+The old side shows the origin region from its first to its last line, so code
+deleted from inside the moved block appears there as deletions of the inner
+diff. A deletion large enough to split the move into two moves becomes an
+ordinary deletion in the source file's diff instead.
+
+Every move is shown expanded at its destination, including a move with no inner
+changes.
+
+** The source file shows a collapsed link
+
+In the file the code left, each moved-out region is a single collapsed line
+that stands for the whole region:
+
+#+begin_example
+report.py
+ 470 - # Class VersionInfo           |
+     | -> moved to core/history.py 18-79 (modified)   [117 lines]
+ 650 - def read_page(...)            |          <- a real deletion, in full
+#+end_example
+
+TAB expands it to the old lines in place. RET jumps to the destination.
+
+Deletions with no destination are always shown in full in their own file's
+diff, at their position. A file deleted entirely shows its links plus whatever
+of it went nowhere.
+
+** Merges are the same rule in reverse
+
+When several files are merged into one, as when a split is reverted, the merged
+file shows one "<- from" region per origin. Each origin file shows its "->
+moved to" links plus its own real deletions. Neither direction needs special
+handling.
+
+** Copies
+
+A copied region shows at its destination as "<- copied from X (still present)",
+side by side with its origin. Nothing is added at the source, since nothing
+changed there.
+
+** Navigation and review coverage
+
+- The file list is the outline, one section per file.
+- =n= / =p= move hunk to hunk. A "<- from" region is one hunk, so =n= lands on
+  its header. Its inner hunks are reached from inside it.
+- On a link line, RET jumps to the other end of the move.
+- Each hunk can be marked as reviewed, and a header counter ("41/52 hunks
+  reviewed") shows what is left. Deletions count like any other hunk.
+
+** Hunk grouping
+
+Hunk navigation is only useful if hunks are not one line each. Neighbouring
+changes inside one changed block are merged into one hunk when both are pure
+deletions, both are pure additions, or both are modifications with as many old
+lines as new lines. Word highlights stay per line. A modification whose sides
+differ in line count (a call split over three lines) stays its own hunk.
+
+** Data model
+
+The output becomes per change set:
+
+- the regular hunks of each file
+- move entries, each with its kind (move or copy), source file and range,
+  destination file and range, and inner diff
+
+Each file's diff refers to the move entries touching it, from either side. A
+diff of two files is the case of a change set with one file.
+
 * Summary checklist for rendering work
 
 - [ ] Decide on line number strategy (custom gutter vs. hybrid =line-prefix=

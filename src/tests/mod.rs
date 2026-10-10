@@ -31,6 +31,7 @@ mod crlf;
 mod modifications;
 mod moves;
 mod render;
+mod word_diff;
 
 // ---------------------------------------------------------------------------
 // Helpers (`pick_*` prefix so they don't collide with the submodule names)

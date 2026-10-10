@@ -285,12 +285,18 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
 
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
 
-    // No n:m hunks: every modification pairs its two sides 1:1.
+    // The two helpers share no real words, so neither is paired with the other.
     for m in &mods {
-        assert_eq!(
-            m.old_content.len(),
-            m.new_content.len(),
-            "modification hunks must pair 1:1, got {m:#?}"
+        let pairs_the_helpers = m
+            .old_content
+            .iter()
+            .any(|l| l.contains("helper_legacy_unused"))
+            && m.new_content
+                .iter()
+                .any(|l| l.contains("helper_format_percentage"));
+        assert!(
+            !pairs_the_helpers,
+            "the removed and added helpers must not be paired, got {m:#?}"
         );
     }
 

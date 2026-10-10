@@ -197,8 +197,7 @@ fn empty_new_file_yields_single_deletion() {
 }
 
 /// `LineHunk::old_highlights_for_line` and `new_highlights_for_line` return
-/// an empty Vec when `inner_word_diff` is empty (the current algorithm
-/// never populates it).  Out-of-bounds indices must not panic.
+/// an empty Vec when `inner_word_diff` is empty.  Out-of-bounds indices must not panic.
 #[test]
 fn line_highlight_helpers_return_empty_when_no_word_diff() {
     let hunk = LineHunk {

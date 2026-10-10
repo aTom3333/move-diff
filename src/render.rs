@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::ops::Range;
 
 use crate::{DiffEntry, LineHunk, MoveHunk};
 
@@ -29,6 +30,8 @@ const CYAN: &str = "\x1b[36m";
 const DIM_RED: &str = "\x1b[2;31m";
 const DIM_GREEN: &str = "\x1b[2;32m";
 const DIM_CYAN: &str = "\x1b[2;36m";
+const REVERSE: &str = "\x1b[7m";
+const NO_REVERSE: &str = "\x1b[27m";
 
 pub fn side_by_side<W: Write>(
     old: &str,
@@ -59,13 +62,17 @@ pub fn side_by_side<W: Write>(
             if let Some(NewEvent::Modification(h_new)) = new_events.get(&new_i) {
                 if std::ptr::eq(*h_old as *const _, *h_new as *const _) {
                     let rows = h_old.old_content.len().max(h_old.new_content.len());
+                    let mut old_highlights = h_old.old_highlights_by_line().into_iter();
+                    let mut new_highlights = h_old.new_highlights_by_line().into_iter();
                     for k in 0..rows {
                         let left = match h_old.old_content.get(k) {
-                            Some(t) => Cell::real(old_i + k, t, '-'),
+                            Some(t) => Cell::real(old_i + k, t, '-')
+                                .highlighted(old_highlights.next().unwrap_or_default()),
                             None => Cell::spacer(),
                         };
                         let right = match h_old.new_content.get(k) {
-                            Some(t) => Cell::real(new_i + k, t, '+'),
+                            Some(t) => Cell::real(new_i + k, t, '+')
+                                .highlighted(new_highlights.next().unwrap_or_default()),
                             None => Cell::spacer(),
                         };
                         write_row(
@@ -224,10 +231,13 @@ enum Column {
     New,
 }
 
-/// One rendered row inside a moved block, with the block-relative offset and text of each side.
+/// One side of a row inside a moved block: block-relative offset, text and word highlights.
+type InnerLine<'a> = (usize, &'a str, Vec<Range<usize>>);
+
+/// One rendered row inside a moved block.
 struct InnerRow<'a> {
-    old: Option<(usize, &'a str)>,
-    new: Option<(usize, &'a str)>,
+    old: Option<InnerLine<'a>>,
+    new: Option<InnerLine<'a>>,
     kind: InnerKind,
 }
 
@@ -242,8 +252,8 @@ fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
         let h_new_start = h.new_range.start - 1;
         while oi < h_old_start && ni < h_new_start {
             rows.push(InnerRow {
-                old: Some((oi, m.old_lines[oi].as_str())),
-                new: Some((ni, m.new_lines[ni].as_str())),
+                old: Some((oi, m.old_lines[oi].as_str(), Vec::new())),
+                new: Some((ni, m.new_lines[ni].as_str(), Vec::new())),
                 kind: InnerKind::Context,
             });
             oi += 1;
@@ -255,15 +265,15 @@ fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
         match (has_old, has_new) {
             (true, true) => {
                 let n = h.old_content.len().max(h.new_content.len());
+                let mut old_highlights = h.old_highlights_by_line().into_iter();
+                let mut new_highlights = h.new_highlights_by_line().into_iter();
                 for k in 0..n {
-                    let old = h
-                        .old_content
-                        .get(k)
-                        .map(|_| (oi + k, m.old_lines[oi + k].as_str()));
-                    let new = h
-                        .new_content
-                        .get(k)
-                        .map(|_| (ni + k, m.new_lines[ni + k].as_str()));
+                    let old = old_highlights
+                        .next()
+                        .map(|highlights| (oi + k, m.old_lines[oi + k].as_str(), highlights));
+                    let new = new_highlights
+                        .next()
+                        .map(|highlights| (ni + k, m.new_lines[ni + k].as_str(), highlights));
                     rows.push(InnerRow {
                         old,
                         new,
@@ -276,7 +286,7 @@ fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
             (true, false) => {
                 for k in 0..h.old_content.len() {
                     rows.push(InnerRow {
-                        old: Some((oi + k, m.old_lines[oi + k].as_str())),
+                        old: Some((oi + k, m.old_lines[oi + k].as_str(), Vec::new())),
                         new: None,
                         kind: InnerKind::Deletion,
                     });
@@ -287,7 +297,7 @@ fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
                 for k in 0..h.new_content.len() {
                     rows.push(InnerRow {
                         old: None,
-                        new: Some((ni + k, m.new_lines[ni + k].as_str())),
+                        new: Some((ni + k, m.new_lines[ni + k].as_str(), Vec::new())),
                         kind: InnerKind::Addition,
                     });
                 }
@@ -299,8 +309,8 @@ fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
 
     while oi < m.old_lines.len() && ni < m.new_lines.len() {
         rows.push(InnerRow {
-            old: Some((oi, m.old_lines[oi].as_str())),
-            new: Some((ni, m.new_lines[ni].as_str())),
+            old: Some((oi, m.old_lines[oi].as_str(), Vec::new())),
+            new: Some((ni, m.new_lines[ni].as_str(), Vec::new())),
             kind: InnerKind::Context,
         });
         oi += 1;
@@ -338,13 +348,13 @@ fn render_move<W: Write>(
 
 /// Build the cell and style for one side of an inner move row.
 fn move_cell<'a>(
-    content: Option<(usize, &'a str)>,
+    content: Option<InnerLine<'a>>,
     range_start: usize,
     column: Column,
     kind: InnerKind,
     anchor_old: bool,
 ) -> (Cell<'a>, Style) {
-    let Some((offset, text)) = content else {
+    let Some((offset, text, highlights)) = content else {
         return (Cell::spacer(), Style::None);
     };
     let line_no = range_start + offset;
@@ -378,7 +388,10 @@ fn move_cell<'a>(
             },
         ),
     };
-    (Cell::real(line_no, text, marker), style)
+    (
+        Cell::real(line_no, text, marker).highlighted(highlights),
+        style,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +439,8 @@ struct Cell<'a> {
     /// Single-char tag printed before the text: `+` added, `-` removed,
     /// `~` moved, `' '` context or spacer.
     marker: char,
+    /// Byte ranges of `text` shown in reverse video.
+    highlights: Vec<Range<usize>>,
 }
 
 impl<'a> Cell<'a> {
@@ -434,13 +449,18 @@ impl<'a> Cell<'a> {
             line_no: Some(line_no),
             text,
             marker,
+            highlights: Vec::new(),
         }
+    }
+    fn highlighted(self, highlights: Vec<Range<usize>>) -> Self {
+        Self { highlights, ..self }
     }
     fn spacer() -> Self {
         Self {
             line_no: None,
             text: "",
             marker: ' ',
+            highlights: Vec::new(),
         }
     }
 }
@@ -459,11 +479,11 @@ fn write_row<W: Write>(
 ) -> io::Result<()> {
     write_gutter(out, colour, left.line_no, left_style)?;
     out.write_all(VBAR.as_bytes())?;
-    write_text(out, colour, left.marker, left.text, left_style)?;
+    write_text(out, colour, &left, left_style)?;
     out.write_all(VBAR.as_bytes())?;
     write_gutter(out, colour, right.line_no, right_style)?;
     out.write_all(VBAR.as_bytes())?;
-    write_text(out, colour, right.marker, right.text, right_style)?;
+    write_text(out, colour, &right, right_style)?;
     writeln!(out)
 }
 
@@ -485,34 +505,40 @@ fn write_gutter<W: Write>(
     }
 }
 
-fn write_text<W: Write>(
-    out: &mut W,
-    colour: bool,
-    marker: char,
-    text: &str,
-    style: Style,
-) -> io::Result<()> {
-    let formatted = format_text(text, TEXT_WIDTH);
+fn write_text<W: Write>(out: &mut W, colour: bool, cell: &Cell, style: Style) -> io::Result<()> {
+    let marker = cell.marker;
     if colour && !matches!(style, Style::None) {
+        let formatted = format_text(cell.text, TEXT_WIDTH, &cell.highlights);
         write!(out, "{}{} {}{}", style.codes(), marker, formatted, RESET)
     } else {
+        let formatted = format_text(cell.text, TEXT_WIDTH, &[]);
         write!(out, "{} {}", marker, formatted)
     }
 }
 
-/// Pad `text` to exactly `width` display characters (truncating if longer).
-/// Control characters are replaced by a space.  This is a deliberately simple
-/// model that assumes one display column per `char`; tabs and double-width
-/// characters are approximated as one column.
-fn format_text(text: &str, width: usize) -> String {
+/// Pad `text` to `width` characters (truncating if longer), with the `highlights` byte ranges
+/// in reverse video and control characters as spaces.
+/// Every `char` counts as one column, tabs and double-width characters included.
+fn format_text(text: &str, width: usize, highlights: &[Range<usize>]) -> String {
     let mut out = String::with_capacity(width);
     let mut count = 0usize;
-    for c in text.chars() {
+    let mut reversed = false;
+    let mut remaining = highlights.iter().peekable();
+    for (offset, c) in text.char_indices() {
         if count >= width {
             break;
         }
+        while remaining.next_if(|r| r.end <= offset).is_some() {}
+        let highlighted = remaining.peek().is_some_and(|r| r.start <= offset);
+        if highlighted != reversed {
+            out.push_str(if highlighted { REVERSE } else { NO_REVERSE });
+            reversed = highlighted;
+        }
         out.push(if c.is_control() { ' ' } else { c });
         count += 1;
+    }
+    if reversed {
+        out.push_str(NO_REVERSE);
     }
     while count < width {
         out.push(' ');
