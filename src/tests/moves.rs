@@ -953,3 +953,194 @@ fn render(view: &View) {
         mv[0]
     );
 }
+
+/// A moved function with an edited and an added line keeps its closing brace,
+/// though the base diff paired that brace with the one of the function it passed.
+#[test]
+fn edited_moved_function_keeps_its_closing_brace() {
+    let old = "\
+fn anchor() {
+    step_one();
+    step_two();
+    step_three();
+}
+
+fn helper(x: u32) -> u32 {
+    let doubled = x * 2;
+    let shifted = doubled + OFFSET;
+    shifted
+}
+";
+    let new = "\
+fn helper(x: u32) -> u32 {
+    let doubled = x * 2;
+    let shifted = doubled + OFFSET + 1;
+    log_value(shifted);
+    shifted
+}
+
+fn anchor() {
+    step_one();
+    step_two();
+    step_three();
+}
+";
+    let result = diff_with_moves(old, new);
+
+    let mv = pick_moves(&result);
+    assert_eq!(mv.len(), 1, "expected one move, got {result:#?}");
+    for lines in [&mv[0].old_lines, &mv[0].new_lines] {
+        assert!(
+            lines[0].starts_with("fn helper") && lines.last().is_some_and(|l| l == "}"),
+            "the move must cover the whole function, got {:#?}",
+            mv[0]
+        );
+    }
+    for h in pick_hunks(&result) {
+        assert!(
+            h.old_content
+                .iter()
+                .chain(&h.new_content)
+                .all(|l| l.is_empty()),
+            "only blank separator lines may change outside the move, got {h:#?}"
+        );
+    }
+}
+
+/// A moved function keeps its own header and closing brace although the base diff
+/// paired them with those of the function it replaced and of a new overload.
+#[test]
+fn moved_function_keeps_header_paired_with_a_neighbour() {
+    let anchor = "\
+void anchor_unchanged_function(Context& context, const Options& options)
+{
+    context.prepare(options);
+    context.run_first_stage();
+    context.run_second_stage();
+    context.run_third_stage();
+    context.collect_results();
+}
+";
+    let destructor = "\
+template<typename T>
+List<T>::~List()
+{
+    // Items are not released here, the pool returns them all at once.
+}
+";
+    let push_front = "\
+template<typename T>
+Item<T>* List<T>::PushFront()
+{
+    Item<T>* const item = m_ItemAllocator.Alloc();
+    item->pPrev = nullptr;
+    item->pNext = m_pFront;
+    m_pFront = item;
+    return item;
+}
+";
+    let overload = "\
+template<typename T>
+Item<T>* List<T>::PushFront(const T& value)
+{
+    Item<T>* const item = PushFront();
+    item->Value = value;
+    return item;
+}
+";
+    let old = format!("{destructor}\n{anchor}\n{push_front}");
+    let new = format!("{push_front}\n{anchor}\n{overload}");
+    let result = diff_with_moves(&old, &new);
+
+    let mv = pick_moves(&result);
+    assert_eq!(mv.len(), 1, "expected one move, got {result:#?}");
+    let expected: Vec<String> = push_front.lines().map(String::from).collect();
+    assert_eq!(
+        mv[0].old_lines, expected,
+        "the move must be the whole function"
+    );
+    assert_eq!(
+        mv[0].new_lines, expected,
+        "the move must be the whole function"
+    );
+    assert!(
+        pick_deletions(&result)
+            .iter()
+            .any(|d| d.old_content.iter().any(|l| l.contains("~List()"))),
+        "the destructor must be a plain deletion, got {result:#?}"
+    );
+    assert!(
+        pick_mods(&result).is_empty(),
+        "nothing pairs with the removed destructor, got {result:#?}"
+    );
+}
+
+/// A long moved block does not carry its move across a long deleted section to a
+/// few matching lines after it.
+#[test]
+fn move_does_not_bridge_a_long_deleted_section() {
+    let anchor = "\
+fn anchor_long_function_used_as_lcs(args: &AnchorArgs) -> AnchorResult {
+    let mut state = AnchorState::default();
+    state.warm_up(args);
+    state.run_phase_one();
+    state.run_phase_two();
+    state.cool_down();
+    state.collect_result()
+}
+";
+    let parts = [
+        "/// The allocator hands out memory from large blocks.\n\
+         /// Each block belongs to exactly one memory type.\n\
+         /// Blocks are created lazily on first use.\n\
+         /// Empty blocks may be released back to the driver.\n\
+         /// Statistics are gathered per block and per heap.\n",
+        "/// Allocations never cross a block boundary.\n\
+         /// Alignment follows the requirements of the resource.\n\
+         /// Buffers and images can share one block.\n\
+         /// A granularity rule keeps them on separate pages.\n\
+         /// Mapping a block maps it as a whole.\n",
+        "/// Pools let the caller choose the block size.\n\
+         /// A pool can also limit the number of blocks.\n\
+         /// Linear pools allocate like a stack or a ring.\n\
+         /// Buddy pools split blocks into halves.\n\
+         /// Every pool keeps its own statistics.\n",
+    ];
+    let old_separators = [
+        "/// Legacy wording kept for older drivers.\n",
+        "/// Deprecated flags are still accepted here.\n",
+    ];
+    let new_separators = [
+        "/// See the release notes for this version.\n",
+        "/// Flags are validated before allocation.\n",
+    ];
+    let removed: String = (1..=30)
+        .map(|k| format!("/// Removed paragraph {k} about defragmenting with the old interface.\n"))
+        .collect();
+    let example = "\
+/// Example:
+/// let allocation = allocator.allocate(&request)?;
+/// allocator.free(allocation);
+";
+    let dense = |separators: &[&str; 2]| -> String {
+        format!(
+            "{}{}{}{}{}",
+            parts[0], separators[0], parts[1], separators[1], parts[2]
+        )
+    };
+    let old = format!("{anchor}\n{}{removed}{example}", dense(&old_separators));
+    let new = format!("{}{example}\n{anchor}", dense(&new_separators));
+    let result = diff_with_moves(&old, &new);
+
+    let mv = pick_moves(&result);
+    assert!(
+        !mv.is_empty(),
+        "expected the documentation to move, got {result:#?}"
+    );
+    for m in &mv {
+        assert!(
+            !m.old_lines.iter().any(|l| l.contains("Removed paragraph")),
+            "no move may span the removed section, got {m:#?}"
+        );
+    }
+}

@@ -72,19 +72,14 @@ fn tokenize(text: &str) -> Vec<Token> {
 }
 
 /// Index pairs of the tokens a Myers diff leaves unchanged, in order.
-/// With `prefer_early`, a match that could sit at several places takes the earliest one.
 fn matching_pairs<'a>(
     old: impl Iterator<Item = &'a str>,
     new: impl Iterator<Item = &'a str>,
-    prefer_early: bool,
 ) -> Vec<(usize, usize)> {
     let mut input = InternedInput::default();
     input.update_before(old);
     input.update_after(new);
-    let mut diff = Diff::compute(Algorithm::Myers, &input);
-    if prefer_early {
-        diff.postprocess_no_heuristic(&input);
-    }
+    let diff = Diff::compute(Algorithm::Myers, &input);
     let old_len = input.before.len() as u32;
     let new_len = input.after.len() as u32;
     let end = Hunk {
@@ -107,13 +102,51 @@ fn matching_pairs<'a>(
     pairs
 }
 
-/// Unchanged pairs of `old` and `new` with each match placed as late as it can go.
+/// Largest `old.len() * new.len()` for which matches are placed exactly; above it a
+/// plain Myers diff places them.
+const MAX_PLACED_CELLS: usize = 4096;
+
+/// Longest common subsequence of `old` and `new`, with each match placed as early as it can go.
+fn earliest_matching_pairs(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
+    if old.len() * new.len() > MAX_PLACED_CELLS {
+        return matching_pairs(old.iter().copied(), new.iter().copied());
+    }
+    // `suffix[i * width + j]` is the length of the longest common subsequence of `old[i..]` and `new[j..]`.
+    let width = new.len() + 1;
+    let mut suffix = vec![0u16; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            suffix[i * width + j] = if old[i] == new[j] {
+                suffix[(i + 1) * width + j + 1] + 1
+            } else {
+                suffix[(i + 1) * width + j].max(suffix[i * width + j + 1])
+            };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if suffix[(i + 1) * width + j] == suffix[i * width + j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+/// Longest common subsequence of `old` and `new`, with each match placed as late as it can go.
 fn latest_matching_pairs(old: &[&str], new: &[&str]) -> Vec<(usize, usize)> {
-    let mut pairs: Vec<(usize, usize)> =
-        matching_pairs(old.iter().rev().copied(), new.iter().rev().copied(), true)
-            .into_iter()
-            .map(|(i, j)| (old.len() - 1 - i, new.len() - 1 - j))
-            .collect();
+    let old_reversed: Vec<&str> = old.iter().rev().copied().collect();
+    let new_reversed: Vec<&str> = new.iter().rev().copied().collect();
+    let mut pairs: Vec<(usize, usize)> = earliest_matching_pairs(&old_reversed, &new_reversed)
+        .into_iter()
+        .map(|(i, j)| (old.len() - 1 - i, new.len() - 1 - j))
+        .collect();
     pairs.reverse();
     pairs
 }
@@ -371,7 +404,6 @@ fn split_into_groups(old: &Block, new: &Block) -> Vec<Group> {
     let pairs = matching_pairs(
         old_tokens.iter().map(|(t, _)| &old.text[t.range.clone()]),
         new_tokens.iter().map(|(t, _)| &new.text[t.range.clone()]),
-        false,
     );
 
     // Cut the block wherever a newline matches a newline, or wherever both
@@ -466,18 +498,13 @@ fn diff_group(group: Group, old: &Block, new: &Block, mode: WhitespaceMode) -> V
     let core_old = group.old.start + old_leading..group.old.end - old_trailing;
     let core_new = group.new.start + new_leading..group.new.end - new_trailing;
 
-    let words_in = |view: &View, lines: &Range<usize>| {
-        view.tokens
-            .iter()
-            .filter(|t| t.kind == Kind::Word && lines.contains(&t.line))
-            .count()
-    };
+    let words_in = |view: &View| view.tokens.iter().filter(|t| t.kind == Kind::Word).count();
     let shared_words = anchors
         .iter()
         .filter(|&&(i, _)| old_view.tokens[i].kind == Kind::Word)
         .count();
-    let total_words = words_in(&old_view, &core_old) + words_in(&new_view, &core_new);
-    if core_old.len() != core_new.len()
+    let total_words = words_in(&old_view) + words_in(&new_view);
+    if group.old.len() != group.new.len()
         && ((2 * shared_words) as f64) < MIN_SHARED_WORDS * total_words as f64
     {
         return vec![
@@ -556,7 +583,6 @@ fn anchors(old: &View, new: &View) -> Vec<(usize, usize)> {
     let word_pairs = matching_pairs(
         old_words.iter().map(|&i| old.token_text(i)),
         new_words.iter().map(|&j| new.token_text(j)),
-        false,
     )
     .into_iter()
     .map(|(a, b)| (old_words[a], new_words[b]));
@@ -578,7 +604,7 @@ fn anchors(old: &View, new: &View) -> Vec<(usize, usize)> {
         let punctuation_pairs = if before_first_word {
             latest_matching_pairs(&old_texts, &new_texts)
         } else {
-            matching_pairs(old_texts.iter().copied(), new_texts.iter().copied(), true)
+            earliest_matching_pairs(&old_texts, &new_texts)
         };
         anchors.extend(
             punctuation_pairs

@@ -523,3 +523,36 @@ fn highlights_by_line_match_highlights_for_line() {
         }
     }
 }
+
+/// A new line after an edited one, sharing only a word with it, is a plain
+/// addition with no word highlights.
+#[test]
+fn added_line_after_an_edited_line_is_a_plain_addition() {
+    let old = "\
+fn compute(x: u32) -> u32 {
+    let doubled = x * 2;
+    let shifted = doubled + OFFSET;
+    shifted
+}
+";
+    let new = "\
+fn compute(x: u32) -> u32 {
+    let doubled = x * 2;
+    let shifted = doubled + OFFSET + 1;
+    log_value(shifted);
+    shifted
+}
+";
+    let result = diff_with_moves(old, new);
+
+    let adds = pick_additions(&result);
+    assert_eq!(adds.len(), 1, "expected one addition, got {result:#?}");
+    assert_eq!(
+        adds[0].new_content,
+        vec!["    log_value(shifted);".to_string()]
+    );
+    assert!(adds[0].inner_word_diff.is_empty());
+    let mods = pick_mods(&result);
+    assert_eq!(mods.len(), 1, "expected one modification, got {result:#?}");
+    assert_eq!(new_highlighted(mods[0], 0), vec!["+ 1"]);
+}
