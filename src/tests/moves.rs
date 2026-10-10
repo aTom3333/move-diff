@@ -142,10 +142,12 @@ def main():
         1,
         "expected one modification covering the wrapped function, got {result:#?}"
     );
-    assert!(mods[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("cache_key = f")),);
+    assert!(
+        mods[0]
+            .new_content
+            .iter()
+            .any(|l| l.contains("cache_key = f")),
+    );
 
     for needle in [
         "def main():",
@@ -240,9 +242,7 @@ letting the heavy air settle over my shoulders like a blanket.";
     assert!(pick_mods(&result).is_empty());
 }
 
-/// One helper moves, one is removed, one is added; the anchor function
-/// stays unchanged. Removed and added helpers group into one
-/// modification since they sit between the same surrounding context.
+/// One helper moves, one is removed, one is added; the anchor function stays unchanged.
 #[test]
 fn move_with_unrelated_addition_and_deletion() {
     let anchor = "\
@@ -284,26 +284,32 @@ fn helper_format_percentage(numerator: f64, denominator: f64) -> String {
     let mods = pick_mods(&result);
 
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
-    assert!(pick_additions(&result).is_empty());
-    assert!(pick_deletions(&result).is_empty());
-    assert_eq!(
-        mods.len(),
-        1,
-        "expected one grouped modification for the helper swap, got {result:#?}"
-    );
 
-    assert!(mv[0]
-        .new_lines
-        .iter()
-        .any(|l| l.contains("fn helper_format_currency")));
-    assert!(mods[0]
-        .old_content
-        .iter()
-        .any(|l| l.contains("fn helper_legacy_unused")));
-    assert!(mods[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("fn helper_format_percentage")));
+    // No n:m hunks: every modification pairs its two sides 1:1.
+    for m in &mods {
+        assert_eq!(
+            m.old_content.len(),
+            m.new_content.len(),
+            "modification hunks must pair 1:1, got {m:#?}"
+        );
+    }
+
+    assert!(
+        mv[0]
+            .new_lines
+            .iter()
+            .any(|l| l.contains("fn helper_format_currency"))
+    );
+    // The removed and added helpers both surface (as modification and/or
+    // addition lines); neither is silently swallowed.
+    assert!(
+        appears_in_output(&result, "fn helper_legacy_unused"),
+        "the removed helper must appear, got {result:#?}"
+    );
+    assert!(
+        appears_in_output(&result, "fn helper_format_percentage"),
+        "the added helper must appear, got {result:#?}"
+    );
 
     for needle in [
         "fn anchor_format_record",
@@ -362,10 +368,11 @@ fn rebuild_search_index(store: &DocumentStore, opts: IndexOpts) -> IndexReport {
     let mv = pick_moves(&result);
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     let m = mv[0];
-    assert!(m
-        .new_lines
-        .iter()
-        .any(|l| l.contains("fn dispatch_request")));
+    assert!(
+        m.new_lines
+            .iter()
+            .any(|l| l.contains("fn dispatch_request"))
+    );
     let section_count = m
         .new_lines
         .iter()
@@ -422,10 +429,11 @@ fn marker_anchor_walk_tree(root: &TreeNode, visitor: &mut dyn TreeVisitor) {
     assert_eq!(mv.len(), 1, "expected exactly one move, got {result:#?}");
     let m = mv[0];
 
-    assert!(m
-        .new_lines
-        .iter()
-        .any(|l| l.contains("fn marker_helper_serialise_id")));
+    assert!(
+        m.new_lines
+            .iter()
+            .any(|l| l.contains("fn marker_helper_serialise_id"))
+    );
 
     assert_eq!(m.old_range, LineRange::new(1, 5));
     assert_eq!(m.new_range, LineRange::new(13, 17));
@@ -797,14 +805,18 @@ fn big_helper_render_document(doc: &Document, target: &mut Output) -> io::Result
     let adds = pick_additions(&result);
     assert_eq!(dels.len(), 1);
     assert_eq!(adds.len(), 1);
-    assert!(dels[0]
-        .old_content
-        .iter()
-        .any(|l| l.contains("fn small_helper_emit_token")));
-    assert!(adds[0]
-        .new_content
-        .iter()
-        .any(|l| l.contains("fn small_helper_emit_token")));
+    assert!(
+        dels[0]
+            .old_content
+            .iter()
+            .any(|l| l.contains("fn small_helper_emit_token"))
+    );
+    assert!(
+        adds[0]
+            .new_content
+            .iter()
+            .any(|l| l.contains("fn small_helper_emit_token"))
+    );
 
     for needle in [
         "fn big_helper_render_document",

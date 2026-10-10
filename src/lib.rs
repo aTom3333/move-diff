@@ -743,12 +743,14 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
             .map(|s| s.to_string())
             .collect();
 
+        let inner_line_diff = line_diff(&old_block, &new_block, move_mode);
+
         results.push(DiffEntry::Move(MoveHunk {
             old_range: LineRange::new(old_range.start + 1, old_range.end + 1),
             new_range: LineRange::new(new_range.start + 1, new_range.end + 1),
             old_lines: old_block,
             new_lines: new_block,
-            inner_line_diff: Vec::new(),
+            inner_line_diff,
         }));
     }
 
@@ -774,6 +776,7 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
                 &old_lines_raw,
                 &new_lines_raw,
                 &mut results,
+                base_mode,
             );
             while i < tagged_old.len() && tagged_old[i].tag == Tag::Moved {
                 i += 1;
@@ -805,6 +808,7 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
             &old_lines_raw,
             &new_lines_raw,
             &mut results,
+            base_mode,
         );
         if old_tag.is_none() && new_tag.is_none() {
             break;
@@ -820,43 +824,164 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
     results
 }
 
-/// If `del_indices` or `add_indices` is non-empty, emit a `LineHunk`
-/// gathering those source lines and clear both buffers.
+/// Align the pending changed lines into hunks, push them, and clear both buffers.
 fn emit_pending_hunk(
     del_indices: &mut Vec<usize>,
     add_indices: &mut Vec<usize>,
     old_lines_raw: &[&str],
     new_lines_raw: &[&str],
     results: &mut Vec<DiffEntry>,
+    mode: WhitespaceMode,
 ) {
     if del_indices.is_empty() && add_indices.is_empty() {
         return;
     }
-    let old_range = match (del_indices.first(), del_indices.last()) {
-        (Some(&first), Some(&last)) => LineRange::new(first + 1, last + 2),
-        _ => LineRange::new(0, 0),
-    };
-    let new_range = match (add_indices.first(), add_indices.last()) {
-        (Some(&first), Some(&last)) => LineRange::new(first + 1, last + 2),
-        _ => LineRange::new(0, 0),
-    };
-    let old_content: Vec<String> = del_indices
+    let old_block: Vec<String> = del_indices
         .iter()
         .map(|&i| old_lines_raw[i].to_string())
         .collect();
-    let new_content: Vec<String> = add_indices
+    let new_block: Vec<String> = add_indices
         .iter()
         .map(|&j| new_lines_raw[j].to_string())
         .collect();
-    results.push(DiffEntry::Hunk(LineHunk {
-        old_range,
-        new_range,
-        old_content,
-        new_content,
-        inner_word_diff: Vec::new(),
-    }));
+    // Each buffer is a run of consecutive lines, so its first index is the base.
+    let old_base = del_indices.first().map(|&i| i + 1).unwrap_or(0);
+    let new_base = add_indices.first().map(|&j| j + 1).unwrap_or(0);
+    for hunk in aligned_hunks(&old_block, &new_block, old_base, new_base, mode) {
+        results.push(DiffEntry::Hunk(hunk));
+    }
     del_indices.clear();
     add_indices.clear();
+}
+
+/// Pair changed lines 1:1 by similarity, the unpaired ones becoming deletions or additions.
+/// (Needleman-Wunsch alignment: <https://en.wikipedia.org/wiki/Needleman%E2%80%93Wunsch_algorithm>)
+fn aligned_hunks(
+    old: &[String],
+    new: &[String],
+    old_base: usize,
+    new_base: usize,
+    mode: WhitespaceMode,
+) -> Vec<LineHunk> {
+    let old_len = old.len();
+    let new_len = new.len();
+
+    let old_norm: Vec<&str> = old.iter().map(|l| normalise_line(l, mode)).collect();
+    let new_norm: Vec<&str> = new.iter().map(|l| normalise_line(l, mode)).collect();
+    let old_tokens: Vec<TokenSet> = old_norm
+        .iter()
+        .map(|&s| tokenize_line(s).collect())
+        .collect();
+    let new_tokens: Vec<TokenSet> = new_norm
+        .iter()
+        .map(|&s| tokenize_line(s).collect())
+        .collect();
+    let similarity = |oi: usize, nj: usize| {
+        line_similarity(
+            old_norm[oi],
+            new_norm[nj],
+            &old_tokens[oi],
+            &new_tokens[nj],
+            0.0,
+        )
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Step {
+        Pair,
+        Delete,
+        Add,
+    }
+
+    // Gap cost is zero, so a deletion facing an addition always pairs.
+    let mut score = vec![vec![0f32; new_len + 1]; old_len + 1];
+    let mut step = vec![vec![Step::Add; new_len + 1]; old_len + 1];
+    for oi in 1..=old_len {
+        step[oi][0] = Step::Delete;
+    }
+    for oi in 1..=old_len {
+        for nj in 1..=new_len {
+            let delete_score = score[oi - 1][nj];
+            let add_score = score[oi][nj - 1];
+            let pair_score = score[oi - 1][nj - 1] + similarity(oi - 1, nj - 1);
+            // Ties prefer pairing, then deletion, then addition.
+            if pair_score >= delete_score && pair_score >= add_score {
+                score[oi][nj] = pair_score;
+                step[oi][nj] = Step::Pair;
+            } else if delete_score >= add_score {
+                score[oi][nj] = delete_score;
+                step[oi][nj] = Step::Delete;
+            } else {
+                score[oi][nj] = add_score;
+                step[oi][nj] = Step::Add;
+            }
+        }
+    }
+
+    let mut ops: Vec<Step> = Vec::new();
+    let (mut oi, mut nj) = (old_len, new_len);
+    while oi > 0 || nj > 0 {
+        let choice = step[oi][nj];
+        ops.push(choice);
+        match choice {
+            Step::Pair => {
+                oi -= 1;
+                nj -= 1;
+            }
+            Step::Delete => oi -= 1,
+            Step::Add => nj -= 1,
+        }
+    }
+    ops.reverse();
+
+    let mut hunks: Vec<LineHunk> = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    for run in ops.chunk_by(|a, b| a == b) {
+        let n = run.len();
+        let (old_n, new_n) = match run[0] {
+            Step::Pair => (n, n),
+            Step::Delete => (n, 0),
+            Step::Add => (0, n),
+        };
+        hunks.push(LineHunk {
+            old_range: LineRange::new(old_base + old_cursor, old_base + old_cursor + old_n),
+            new_range: LineRange::new(new_base + new_cursor, new_base + new_cursor + new_n),
+            old_content: old[old_cursor..old_cursor + old_n].to_vec(),
+            new_content: new[new_cursor..new_cursor + new_n].to_vec(),
+            inner_word_diff: Vec::new(),
+        });
+        old_cursor += old_n;
+        new_cursor += new_n;
+    }
+    hunks
+}
+
+/// Line diff of a moved block's two sides, with 1-based ranges inside the block.
+fn line_diff(old_lines: &[String], new_lines: &[String], mode: WhitespaceMode) -> Vec<LineHunk> {
+    use imara_diff::{Algorithm, Diff, InternedInput};
+
+    let old_joined = old_lines.join("\n");
+    let new_joined = new_lines.join("\n");
+    let input = InternedInput::new(
+        NormalisedLines::new(&old_joined, mode),
+        NormalisedLines::new(&new_joined, mode),
+    );
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+
+    let mut hunks = Vec::new();
+    for h in diff.hunks() {
+        let (os, oe) = (h.before.start as usize, h.before.end as usize);
+        let (ns, ne) = (h.after.start as usize, h.after.end as usize);
+        hunks.extend(aligned_hunks(
+            &old_lines[os..oe],
+            &new_lines[ns..ne],
+            os + 1,
+            ns + 1,
+            mode,
+        ));
+    }
+    hunks
 }
 
 // ---------------------------------------------------------------------------

@@ -84,12 +84,9 @@ pub fn side_by_side<W: Write>(
             }
         }
 
-        // Old side: deletion, or the old half of an unpaired modification
-        // (cursor on the new side hasn't aligned yet -- degraded case).
-        if let Some(h) = match old_events.get(&old_i) {
-            Some(OldEvent::Deletion(h)) | Some(OldEvent::Modification(h)) => Some(*h),
-            _ => None,
-        } {
+        // Old side: a deletion. An unpaired modification falls through so the
+        // pending addition is drawn first and the two sides then pair.
+        if let Some(OldEvent::Deletion(h)) = old_events.get(&old_i) {
             for (k, line) in h.old_content.iter().enumerate() {
                 write_row(
                     out,
@@ -104,38 +101,15 @@ pub fn side_by_side<W: Write>(
             continue;
         }
 
-        // Old side: a moved block appears at its old position.  The new
-        // content of the move is shown on the right as a phantom, with
-        // the line number of where it actually lives in the new file.
+        // Old side: a moved block at its old position.
         if let Some(OldEvent::MoveAtOld(m)) = old_events.get(&old_i) {
-            let rows = m.old_lines.len().max(m.new_lines.len());
-            for k in 0..rows {
-                let left = match m.old_lines.get(k) {
-                    Some(t) => Cell::real(old_i + k, t, '~'),
-                    None => Cell::spacer(),
-                };
-                let right = match m.new_lines.get(k) {
-                    Some(t) => Cell::phantom(m.new_range.start + k, t),
-                    None => Cell::spacer(),
-                };
-                write_row(
-                    out,
-                    colour,
-                    left,
-                    Style::MoveReal,
-                    right,
-                    Style::MovePhantom,
-                )?;
-            }
+            render_move(out, colour, m, true)?;
             old_i += m.old_lines.len();
             continue;
         }
 
-        // New side: addition, or the new half of an unpaired modification.
-        if let Some(h) = match new_events.get(&new_i) {
-            Some(NewEvent::Addition(h)) | Some(NewEvent::Modification(h)) => Some(*h),
-            _ => None,
-        } {
+        // New side: an addition.
+        if let Some(NewEvent::Addition(h)) = new_events.get(&new_i) {
             for (k, line) in h.new_content.iter().enumerate() {
                 write_row(
                     out,
@@ -150,29 +124,9 @@ pub fn side_by_side<W: Write>(
             continue;
         }
 
-        // New side: a moved block appears at its new position.  The old
-        // content of the move is shown on the left as a phantom, with the
-        // line number of where it actually lives in the old file.
+        // New side: a moved block at its new position.
         if let Some(NewEvent::MoveAtNew(m)) = new_events.get(&new_i) {
-            let rows = m.old_lines.len().max(m.new_lines.len());
-            for k in 0..rows {
-                let left = match m.old_lines.get(k) {
-                    Some(t) => Cell::phantom(m.old_range.start + k, t),
-                    None => Cell::spacer(),
-                };
-                let right = match m.new_lines.get(k) {
-                    Some(t) => Cell::real(new_i + k, t, '~'),
-                    None => Cell::spacer(),
-                };
-                write_row(
-                    out,
-                    colour,
-                    left,
-                    Style::MovePhantom,
-                    right,
-                    Style::MoveReal,
-                )?;
-            }
+            render_move(out, colour, m, false)?;
             new_i += m.new_lines.len();
             continue;
         }
@@ -253,6 +207,181 @@ fn index_events(
 }
 
 // ---------------------------------------------------------------------------
+// Move rendering (with inner line diff)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum InnerKind {
+    Context,
+    Modification,
+    Deletion,
+    Addition,
+}
+
+#[derive(Clone, Copy)]
+enum Column {
+    Old,
+    New,
+}
+
+/// One rendered row inside a moved block, with the block-relative offset and text of each side.
+struct InnerRow<'a> {
+    old: Option<(usize, &'a str)>,
+    new: Option<(usize, &'a str)>,
+    kind: InnerKind,
+}
+
+/// Align a moved block's two sides into rows using its inner line diff.
+fn move_inner_rows(m: &MoveHunk) -> Vec<InnerRow<'_>> {
+    let mut rows = Vec::new();
+    let mut oi = 0usize;
+    let mut ni = 0usize;
+
+    for h in &m.inner_line_diff {
+        let h_old_start = h.old_range.start - 1;
+        let h_new_start = h.new_range.start - 1;
+        while oi < h_old_start && ni < h_new_start {
+            rows.push(InnerRow {
+                old: Some((oi, m.old_lines[oi].as_str())),
+                new: Some((ni, m.new_lines[ni].as_str())),
+                kind: InnerKind::Context,
+            });
+            oi += 1;
+            ni += 1;
+        }
+
+        let has_old = !h.old_content.is_empty();
+        let has_new = !h.new_content.is_empty();
+        match (has_old, has_new) {
+            (true, true) => {
+                let n = h.old_content.len().max(h.new_content.len());
+                for k in 0..n {
+                    let old = h
+                        .old_content
+                        .get(k)
+                        .map(|_| (oi + k, m.old_lines[oi + k].as_str()));
+                    let new = h
+                        .new_content
+                        .get(k)
+                        .map(|_| (ni + k, m.new_lines[ni + k].as_str()));
+                    rows.push(InnerRow {
+                        old,
+                        new,
+                        kind: InnerKind::Modification,
+                    });
+                }
+                oi += h.old_content.len();
+                ni += h.new_content.len();
+            }
+            (true, false) => {
+                for k in 0..h.old_content.len() {
+                    rows.push(InnerRow {
+                        old: Some((oi + k, m.old_lines[oi + k].as_str())),
+                        new: None,
+                        kind: InnerKind::Deletion,
+                    });
+                }
+                oi += h.old_content.len();
+            }
+            (false, true) => {
+                for k in 0..h.new_content.len() {
+                    rows.push(InnerRow {
+                        old: None,
+                        new: Some((ni + k, m.new_lines[ni + k].as_str())),
+                        kind: InnerKind::Addition,
+                    });
+                }
+                ni += h.new_content.len();
+            }
+            (false, false) => {}
+        }
+    }
+
+    while oi < m.old_lines.len() && ni < m.new_lines.len() {
+        rows.push(InnerRow {
+            old: Some((oi, m.old_lines[oi].as_str())),
+            new: Some((ni, m.new_lines[ni].as_str())),
+            kind: InnerKind::Context,
+        });
+        oi += 1;
+        ni += 1;
+    }
+    rows
+}
+
+/// Render a moved block, real on the old side when `anchor_old` and phantom on the other.
+fn render_move<W: Write>(
+    out: &mut W,
+    colour: bool,
+    m: &MoveHunk,
+    anchor_old: bool,
+) -> io::Result<()> {
+    for row in move_inner_rows(m) {
+        let (left, left_style) = move_cell(
+            row.old,
+            m.old_range.start,
+            Column::Old,
+            row.kind,
+            anchor_old,
+        );
+        let (right, right_style) = move_cell(
+            row.new,
+            m.new_range.start,
+            Column::New,
+            row.kind,
+            anchor_old,
+        );
+        write_row(out, colour, left, left_style, right, right_style)?;
+    }
+    Ok(())
+}
+
+/// Build the cell and style for one side of an inner move row.
+fn move_cell<'a>(
+    content: Option<(usize, &'a str)>,
+    range_start: usize,
+    column: Column,
+    kind: InnerKind,
+    anchor_old: bool,
+) -> (Cell<'a>, Style) {
+    let Some((offset, text)) = content else {
+        return (Cell::spacer(), Style::None);
+    };
+    let line_no = range_start + offset;
+    let is_anchor = match column {
+        Column::Old => anchor_old,
+        Column::New => !anchor_old,
+    };
+    let (marker, style) = match (kind, column) {
+        (InnerKind::Context, _) => (
+            '~',
+            if is_anchor {
+                Style::MoveReal
+            } else {
+                Style::MovePhantom
+            },
+        ),
+        (_, Column::Old) => (
+            '-',
+            if is_anchor {
+                Style::DeletionReal
+            } else {
+                Style::DeletionPhantom
+            },
+        ),
+        (_, Column::New) => (
+            '+',
+            if is_anchor {
+                Style::AdditionReal
+            } else {
+                Style::AdditionPhantom
+            },
+        ),
+    };
+    (Cell::real(line_no, text, marker), style)
+}
+
+// ---------------------------------------------------------------------------
 // Cells and styling
 // ---------------------------------------------------------------------------
 
@@ -261,6 +390,8 @@ enum Style {
     None,
     DeletionReal,
     AdditionReal,
+    DeletionPhantom,
+    AdditionPhantom,
     MoveReal,
     MovePhantom,
 }
@@ -271,16 +402,21 @@ impl Style {
             Style::None => "",
             Style::DeletionReal => RED,
             Style::AdditionReal => GREEN,
+            Style::DeletionPhantom => DIM_RED,
+            Style::AdditionPhantom => DIM_GREEN,
             Style::MoveReal => CYAN,
             Style::MovePhantom => DIM_CYAN,
         }
     }
-}
 
-// Silence unused-variant warnings: these are kept for the future modification-
-// grouping work but the algorithm does not produce them yet.
-#[allow(dead_code)]
-const _UNUSED_DIM_STYLES: (&str, &str) = (DIM_RED, DIM_GREEN);
+    /// Whether this style marks a phantom row.
+    fn is_phantom(self) -> bool {
+        matches!(
+            self,
+            Style::MovePhantom | Style::DeletionPhantom | Style::AdditionPhantom
+        )
+    }
+}
 
 struct Cell<'a> {
     /// `None` = phantom or pure spacer (gutter shows blanks).
@@ -288,8 +424,7 @@ struct Cell<'a> {
     /// `""` = pure spacer (no visible content).
     text: &'a str,
     /// Single-char tag printed before the text: `+` added, `-` removed,
-    /// `~` moved (real side), `#` phantom of a move, `' '` context or
-    /// spacer.
+    /// `~` moved, `' '` context or spacer.
     marker: char,
 }
 
@@ -299,13 +434,6 @@ impl<'a> Cell<'a> {
             line_no: Some(line_no),
             text,
             marker,
-        }
-    }
-    fn phantom(line_no: usize, text: &'a str) -> Self {
-        Self {
-            line_no: Some(line_no),
-            text,
-            marker: '#',
         }
     }
     fn spacer() -> Self {
@@ -350,7 +478,7 @@ fn write_gutter<W: Write>(
         None => format!("{:width$}", "", width = LINE_NO_WIDTH),
     };
     // Dim the gutter on phantom rows so the "real" gutters stand out.
-    if colour && matches!(style, Style::MovePhantom) {
+    if colour && style.is_phantom() {
         write!(out, "{}{}{}", style.codes(), formatted, RESET)
     } else {
         out.write_all(formatted.as_bytes())
