@@ -28,6 +28,7 @@ use super::*;
 
 mod basic;
 mod crlf;
+mod files;
 mod modifications;
 mod moves;
 mod render;

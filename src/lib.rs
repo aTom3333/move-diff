@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+#[cfg(feature = "git")]
+pub mod git;
 mod moves;
 pub mod render;
 mod word_diff;
@@ -167,6 +169,39 @@ pub struct MoveHunk {
 pub enum DiffEntry {
     Hunk(LineHunk),
     Move(MoveHunk),
+}
+
+/// One file of a change set, with its contents before and after the change.
+/// An added file has an empty `old`, a deleted one an empty `new`.
+#[derive(Debug, Clone, Copy)]
+pub struct FilePair<'a> {
+    pub path: &'a str,
+    pub old: &'a str,
+    pub new: &'a str,
+}
+
+/// The changes of one file outside moves, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub hunks: Vec<LineHunk>,
+}
+
+/// A moved block, from a file of the change set to the same or another one.
+/// `old_file` and `new_file` index [`ChangeSetDiff::files`]; the ranges of
+/// `hunk` are local to each file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMove {
+    pub old_file: usize,
+    pub new_file: usize,
+    pub hunk: MoveHunk,
+}
+
+/// Result of [`diff_files`]: the changes of each file, in input order, and the moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSetDiff {
+    pub files: Vec<FileDiff>,
+    pub moves: Vec<FileMove>,
 }
 
 /// How leniently lines should be compared. Three points on a strictness
@@ -353,74 +388,164 @@ pub fn diff_with_moves(old: &str, new: &str) -> Vec<DiffEntry> {
 
 /// Like [`diff_with_moves`] but with explicit configuration.
 pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<DiffEntry> {
+    let mut diff = diff_files(&[FilePair { path: "", old, new }], config);
+    let hunks = diff.files.pop().map_or_else(Vec::new, |file| file.hunks);
+    diff.moves
+        .into_iter()
+        .map(|m| DiffEntry::Move(m.hunk))
+        .chain(hunks.into_iter().map(DiffEntry::Hunk))
+        .collect()
+}
+
+/// The lines of one side of a change set, all files back to back with a
+/// separator line between two files.
+struct Joined<'a> {
+    raw: Vec<&'a str>,
+    tagged: Vec<TaggedLine<'a>>,
+    /// Index in `raw` of the first line of each file.
+    starts: Vec<usize>,
+}
+
+impl<'a> Joined<'a> {
+    fn new(file_count: usize) -> Self {
+        Self {
+            raw: Vec::new(),
+            tagged: Vec::new(),
+            starts: Vec::with_capacity(file_count),
+        }
+    }
+
+    fn push_file(
+        &mut self,
+        separator: Option<&'a str>,
+        raw: Vec<&'a str>,
+        tagged: Vec<TaggedLine<'a>>,
+    ) {
+        if let Some(separator) = separator {
+            self.raw.push("");
+            self.tagged.push(TaggedLine {
+                tag: Tag::Unchanged,
+                base_content: separator,
+                move_content: separator,
+            });
+        }
+        self.starts.push(self.raw.len());
+        self.raw.extend(raw);
+        self.tagged.extend(tagged);
+    }
+
+    /// The file holding line `index`, and the index of its first line.
+    fn file_of(&self, index: usize) -> (usize, usize) {
+        let file = self.starts.partition_point(|&start| start <= index) - 1;
+        (file, self.starts[file])
+    }
+}
+
+/// `range` of a joined side made local to the file starting at line `start`
+/// (0-indexed); the empty range at 0 stays as it is.
+fn local_range(range: &LineRange, start: usize) -> LineRange {
+    if range.start == 0 && range.end == 0 {
+        return range.clone();
+    }
+    LineRange::new(range.start - start, range.end - start)
+}
+
+/// One `TaggedLine` per source line: `Tag::Changed` for lines the base diff
+/// classified as deleted or added, `Tag::Unchanged` for LCS-kept lines.
+fn tag_lines<'l>(
+    lines: &[&'l str],
+    is_changed: impl Fn(u32) -> bool,
+    config: &MoveConfig,
+) -> Vec<TaggedLine<'l>> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| TaggedLine {
+            tag: if is_changed(idx as u32) {
+                Tag::Changed
+            } else {
+                Tag::Unchanged
+            },
+            base_content: normalise_line(line, config.base_whitespace),
+            move_content: normalise_line(line, config.effective_move_whitespace()),
+        })
+        .collect()
+}
+
+/// Compute the diff of a change set, detecting blocks moved inside a file or between files.
+///
+/// Each file gets its own base diff. Move detection then runs on the changed
+/// lines of all files at once, so a block can move to any file of the set.
+pub fn diff_files(files: &[FilePair], config: &MoveConfig) -> ChangeSetDiff {
     use imara_diff::{Algorithm, Diff, InternedInput};
-
-    // Base line diff. Lines are interned under the configured
-    // `base_whitespace` mode so CRLF/LF or indentation differences only
-    // surface as a diff when the user actually wants them to.
-    let input = InternedInput::new(
-        NormalisedLines::new(old, config.base_whitespace),
-        NormalisedLines::new(new, config.base_whitespace),
-    );
-    let diff = Diff::compute(Algorithm::Histogram, &input);
-
-    let old_lines_raw: Vec<&str> = old.lines().collect();
-    let new_lines_raw: Vec<&str> = new.lines().collect();
 
     let base_mode = config.base_whitespace;
     let move_mode = config.effective_move_whitespace();
 
-    // One `TaggedLine` per source line on each side: `Tag::Changed` for
-    // lines the base diff classified as delete/add, `Tag::Unchanged` for
-    // LCS-kept lines.
-    let tag_for = |is_changed: bool| {
-        if is_changed {
-            Tag::Changed
-        } else {
-            Tag::Unchanged
-        }
-    };
-    let mut tagged_old: Vec<TaggedLine> = old_lines_raw
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| TaggedLine {
-            tag: tag_for(diff.is_removed(idx as u32)),
-            base_content: normalise_line(line, base_mode),
-            move_content: normalise_line(line, move_mode),
-        })
+    // A separator matches no real line, so the files never run into each
+    // other: hunks, moves and slides all stop at unchanged lines that differ.
+    let separators: Vec<String> = (0..files.len())
+        .map(|index| format!("\0file\0{index}"))
         .collect();
-    let mut tagged_new: Vec<TaggedLine> = new_lines_raw
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| TaggedLine {
-            tag: tag_for(diff.is_added(idx as u32)),
-            base_content: normalise_line(line, base_mode),
-            move_content: normalise_line(line, move_mode),
-        })
-        .collect();
+    let mut old_side = Joined::new(files.len());
+    let mut new_side = Joined::new(files.len());
+    for (index, file) in files.iter().enumerate() {
+        // Base line diff. Lines are interned under the configured
+        // `base_whitespace` mode so CRLF/LF or indentation differences only
+        // surface as a diff when the user actually wants them to.
+        let input = InternedInput::new(
+            NormalisedLines::new(file.old, base_mode),
+            NormalisedLines::new(file.new, base_mode),
+        );
+        let diff = Diff::compute(Algorithm::Histogram, &input);
 
-    let move_ranges = moves::detect_moves(&mut tagged_old, &mut tagged_new, config);
-    let mut results: Vec<DiffEntry> = move_ranges
+        let old_raw: Vec<&str> = file.old.lines().collect();
+        let new_raw: Vec<&str> = file.new.lines().collect();
+        let old_tagged = tag_lines(&old_raw, |idx| diff.is_removed(idx), config);
+        let new_tagged = tag_lines(&new_raw, |idx| diff.is_added(idx), config);
+        let separator = (index > 0).then(|| separators[index].as_str());
+        old_side.push_file(separator, old_raw, old_tagged);
+        new_side.push_file(separator, new_raw, new_tagged);
+    }
+
+    let move_ranges = moves::detect_moves(&mut old_side.tagged, &mut new_side.tagged, config);
+    let moves: Vec<FileMove> = move_ranges
         .into_iter()
         .map(|(old_range, new_range)| {
-            let old_block: Vec<String> = old_lines_raw[old_range.clone()]
+            let old_block: Vec<String> = old_side.raw[old_range.clone()]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            let new_block: Vec<String> = new_lines_raw[new_range.clone()]
+            let new_block: Vec<String> = new_side.raw[new_range.clone()]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
             let inner_line_diff = line_diff(&old_block, &new_block, move_mode);
-            DiffEntry::Move(MoveHunk {
-                old_range: LineRange::new(old_range.start + 1, old_range.end + 1),
-                new_range: LineRange::new(new_range.start + 1, new_range.end + 1),
-                old_lines: old_block,
-                new_lines: new_block,
-                inner_line_diff,
-            })
+            let (old_file, old_start) = old_side.file_of(old_range.start);
+            let (new_file, new_start) = new_side.file_of(new_range.start);
+            FileMove {
+                old_file,
+                new_file,
+                hunk: MoveHunk {
+                    old_range: LineRange::new(
+                        old_range.start - old_start + 1,
+                        old_range.end - old_start + 1,
+                    ),
+                    new_range: LineRange::new(
+                        new_range.start - new_start + 1,
+                        new_range.end - new_start + 1,
+                    ),
+                    old_lines: old_block,
+                    new_lines: new_block,
+                    inner_line_diff,
+                },
+            }
         })
         .collect();
+
+    let tagged_old = &old_side.tagged;
+    let tagged_new = &new_side.tagged;
+    let mut hunks: Vec<LineHunk> = Vec::new();
 
     // Output assembly: walk both `tagged_old` and `tagged_new` in
     // lockstep, gathering runs of `Tag::Changed` lines on each side
@@ -441,10 +566,10 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
             emit_pending_hunk(
                 &mut del_indices,
                 &mut add_indices,
-                &old_lines_raw,
-                &new_lines_raw,
+                &old_side.raw,
+                &new_side.raw,
                 base_mode,
-                &mut results,
+                &mut hunks,
             );
             while i < tagged_old.len() && tagged_old[i].tag == Tag::Moved {
                 i += 1;
@@ -473,10 +598,10 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         emit_pending_hunk(
             &mut del_indices,
             &mut add_indices,
-            &old_lines_raw,
-            &new_lines_raw,
+            &old_side.raw,
+            &new_side.raw,
             base_mode,
-            &mut results,
+            &mut hunks,
         );
         if old_tag.is_none() && new_tag.is_none() {
             break;
@@ -489,7 +614,34 @@ pub fn diff_with_moves_config(old: &str, new: &str, config: &MoveConfig) -> Vec<
         }
     }
 
-    results
+    // Separators are synchronisation points on both sides, so both sides of a
+    // hunk always lie in the same file.
+    let mut file_diffs: Vec<FileDiff> = files
+        .iter()
+        .map(|file| FileDiff {
+            path: file.path.to_string(),
+            hunks: Vec::new(),
+        })
+        .collect();
+    for hunk in hunks {
+        let (file, old_start, new_start) = if hunk.old_content.is_empty() {
+            let (file, new_start) = new_side.file_of(hunk.new_range.start - 1);
+            (file, old_side.starts[file], new_start)
+        } else {
+            let (file, old_start) = old_side.file_of(hunk.old_range.start - 1);
+            (file, old_start, new_side.starts[file])
+        };
+        file_diffs[file].hunks.push(LineHunk {
+            old_range: local_range(&hunk.old_range, old_start),
+            new_range: local_range(&hunk.new_range, new_start),
+            ..hunk
+        });
+    }
+
+    ChangeSetDiff {
+        files: file_diffs,
+        moves,
+    }
 }
 
 /// Group the pending changed lines into hunks, push them, and clear both buffers.
@@ -499,7 +651,7 @@ fn emit_pending_hunk(
     old_lines_raw: &[&str],
     new_lines_raw: &[&str],
     mode: WhitespaceMode,
-    results: &mut Vec<DiffEntry>,
+    results: &mut Vec<LineHunk>,
 ) {
     if del_indices.is_empty() && add_indices.is_empty() {
         return;
@@ -516,7 +668,7 @@ fn emit_pending_hunk(
     let old_base = del_indices.first().map(|&i| i + 1).unwrap_or(0);
     let new_base = add_indices.first().map(|&j| j + 1).unwrap_or(0);
     for hunk in word_diff::grouped_hunks(&old_block, &new_block, old_base, new_base, mode) {
-        results.push(DiffEntry::Hunk(hunk));
+        results.push(hunk);
     }
     del_indices.clear();
     add_indices.clear();

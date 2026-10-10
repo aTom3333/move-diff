@@ -6,3 +6,8 @@ edition = "2024"
 [dependencies]
 imara-diff = "0.2"
 itertools = "0.14.0"
+gix = { version = "0.88", optional = true, default-features = false, features = ["sha1", "revision", "blob-diff", "max-performance-safe"] }
+
+[features]
+# Reading the change set of a commit from a git repository.
+git = ["dep:gix"]

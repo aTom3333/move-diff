@@ -10,6 +10,11 @@ use crate::{MoveConfig, Tag, TaggedLine};
 
 /// A content or token found on more lines than this on one side yields no seed.
 const MAX_SEED_OCCURRENCES: usize = 16;
+/// A line whose text appears more often than this on one side of the change set is
+/// boilerplate, such as a license header: it carries no evidence of where code went.
+const MAX_INFORMATIVE_OCCURRENCES: usize = 16;
+/// Number of informative lines a move must hold, unless fewer moved lines are asked for.
+const MIN_INFORMATIVE_LINES: usize = 2;
 /// Number of rarest tokens of a deleted line looked up for fuzzy seeds.
 const SEED_TOKENS_PER_LINE: usize = 4;
 /// Number of earlier runs a run may be chained after.
@@ -102,6 +107,8 @@ struct Sides<'s, 'a> {
     /// Number of representative lines before each position, whatever their tag, then in total.
     old_content_before: Vec<usize>,
     new_content_before: Vec<usize>,
+    /// Whether each old line is representative and not boilerplate.
+    old_informative: Vec<bool>,
     min_similarity: f32,
 }
 
@@ -133,6 +140,25 @@ fn is_representative(line: &TaggedLine, min_alphanumeric: usize) -> bool {
         .filter(|c| c.is_alphanumeric())
         .count()
         >= min_alphanumeric
+}
+
+/// Whether each old line is representative and appears at most
+/// [`MAX_INFORMATIVE_OCCURRENCES`] times on each side, whatever the tags.
+fn informative_lines(old: &[TaggedLine], new: &[TaggedLine], min_alphanumeric: usize) -> Vec<bool> {
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for line in old {
+        counts.entry(line.move_content).or_default().0 += 1;
+    }
+    for line in new {
+        counts.entry(line.move_content).or_default().1 += 1;
+    }
+    old.iter()
+        .map(|line| {
+            let (in_old, in_new) = counts[line.move_content];
+            is_representative(line, min_alphanumeric)
+                && in_old.max(in_new) <= MAX_INFORMATIVE_OCCURRENCES
+        })
+        .collect()
 }
 
 /// Number of representative lines before each position, then in total.
@@ -236,6 +262,8 @@ struct Run {
     /// Pairs whose old line is representative, and the sum of their similarities.
     content_anchors: usize,
     similarity_sum: f32,
+    /// Pairs whose old line is informative.
+    informative_anchors: usize,
 }
 
 impl Run {
@@ -254,8 +282,10 @@ impl Run {
             len,
             content_anchors: 0,
             similarity_sum: 0.0,
+            informative_anchors: 0,
         };
         for k in 0..len {
+            run.informative_anchors += usize::from(sides.old_informative[old + k]);
             if sides.old_info[old + k]
                 .as_ref()
                 .is_some_and(|info| info.representative)
@@ -314,6 +344,10 @@ impl Chain {
 
     fn content_anchors(&self) -> usize {
         self.runs.iter().map(|r| r.content_anchors).sum()
+    }
+
+    fn informative_anchors(&self) -> usize {
+        self.runs.iter().map(|r| r.informative_anchors).sum()
     }
 
     fn similarity_sum(&self) -> f32 {
@@ -538,11 +572,15 @@ pub(crate) fn detect_moves<'a>(
         new_content_unchanged_before: unchanged_before(tagged_new, config.min_alphanumeric),
         old_content_before: content_before(tagged_old, config.min_alphanumeric),
         new_content_before: content_before(tagged_new, config.min_alphanumeric),
+        old_informative: informative_lines(tagged_old, tagged_new, config.min_alphanumeric),
         min_similarity: config.min_similarity,
     };
 
     let runs = runs(&sides, seeds(&sides));
-    let is_move_worthy = |c: &Chain| c.anchor_count() >= config.min_move_lines;
+    let min_informative = MIN_INFORMATIVE_LINES.min(config.min_move_lines);
+    let is_move_worthy = |c: &Chain| {
+        c.anchor_count() >= config.min_move_lines && c.informative_anchors() >= min_informative
+    };
     let (in_place, mut moves): (Vec<Chain>, Vec<Chain>) =
         chains(&sides, runs, config.min_block_anchor_ratio)
             .into_iter()
@@ -659,6 +697,22 @@ fn brace_balance(text: &str) -> isize {
         .sum()
 }
 
+/// Whether each block of consecutive `lines` has a changed or moved line just before or after it.
+fn borders_changes(tagged: &[TaggedLine], mut lines: Vec<usize>) -> bool {
+    lines.sort_unstable();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for line in lines {
+        match blocks.last_mut() {
+            Some((_, end)) if *end + 1 == line => *end = line,
+            _ => blocks.push((line, line)),
+        }
+    }
+    let is_changed = |i: usize| tagged.get(i).is_some_and(|l| l.tag != Tag::Unchanged);
+    blocks
+        .iter()
+        .all(|&(start, end)| (start > 0 && is_changed(start - 1)) || is_changed(end + 1))
+}
+
 /// Grow each move over the equal lines just past its ends, up to the last of them with
 /// real content or, at the end, closing a brace opened in the move. Lines the base diff
 /// kept unchanged are taken too, and their former partners become ordinary changes.
@@ -726,6 +780,20 @@ fn extend_moves(
                 }
                 depth += balance;
                 k += 1;
+            }
+            // Unchanged lines are only taken when the partners they leave behind
+            // border changes or moves on their own side, so that they join existing
+            // hunks or move gaps. A partner block in the middle of unchanged code
+            // means the base diff rightly kept those lines in place.
+            let released = |partner: &[Option<usize>], range: &Range<usize>| -> Vec<usize> {
+                (1..=taken)
+                    .filter_map(|k| step(range, k).and_then(|i| partner[i]))
+                    .collect()
+            };
+            if !(borders_changes(tagged_new, released(&old_partner, old))
+                && borders_changes(tagged_old, released(&new_partner, new)))
+            {
+                taken = 0;
             }
             for k in 1..=taken {
                 let (Some(i), Some(j)) = (step(old, k), step(new, k)) else {
